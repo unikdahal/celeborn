@@ -1,0 +1,33 @@
+# This workflow will build a Java project with Maven
+# For more information see: https://help.github.com/actions/language-and-framework-guides/building-and-testing-java-with-maven
+name: Focused raw push validation
+on:
+  push:
+    branches: ['ci/raw-buffer-validation-cd212111']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+      - name: Check encoder and client ownership tests
+        run: |
+          build/mvn -B -ntp -pl client -am -Dtest=MessageEncoderReleaseSuiteJ,PushDataBodyBufferSuiteJ,ShuffleClientRawPushSuiteJ -Dsurefire.failIfNoSpecifiedTests=false -DwildcardSuites=org.apache.celeborn.skipScalaForJavaOnly test
+          for suite in PushDataBodyBufferSuiteJ ShuffleClientRawPushSuiteJ; do
+            grep -E 'tests="[1-9][0-9]*"' client/target/surefire-reports/TEST-org.apache.celeborn.client.$suite.xml
+          done
+      - name: Verify replicated raw shuffle read-back
+        if: success() || failure()
+        run: |
+          # Exclude only the unrelated master test that fails to compile on the shared base.
+          mv master/src/test/java/org/apache/celeborn/service/deploy/master/clustermeta/ha/StateMachineApplyLagSuiteJ.java "$RUNNER_TEMP/"
+          build/mvn -B -ntp -pl worker -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -DwildcardSuites=org.apache.celeborn.service.deploy.cluster.RawPushDataReadWriteSuite test
+          grep -E 'Tests: succeeded [1-9]|Total number of tests run: [1-9]' worker/target/surefire-reports/TestSuite.txt
