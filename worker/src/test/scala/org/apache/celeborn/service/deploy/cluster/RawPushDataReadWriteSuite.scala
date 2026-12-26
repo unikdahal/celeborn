@@ -46,11 +46,16 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
   with Logging with MiniClusterFeature with BeforeAndAfterAll {
 
   private var masterPort = 0
+  private var hardSplits: () => Long = () => 0L
 
   override def beforeAll(): Unit = {
     val workerConf = Map(
       CelebornConf.WORKER_PARTITION_SPLIT_MIN_SIZE.key -> "64k")
-    val (m, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf)
+    val (m, workers) = setupMiniClusterWithRandomPorts(workerConf = workerConf)
+    hardSplits = () => workers.toSeq.flatMap(
+      _.workerSource.metricRegistry.getCounters.asScala.toSeq.collect {
+        case (name, counter) if name.contains("WriteDataHardSplitCount") => counter.getCount
+      }).sum
     masterPort = m.conf.masterPort
   }
 
@@ -112,6 +117,7 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
     val client = new ShuffleClientImpl(app, conf, UserIdentifier("mock", "mock"))
     client.setupLifecycleManagerRef(lifecycleManager.self)
     try {
+      val splitsBeforePush = hardSplits()
       val shuffleId = 1
       val numMappers = 2
       val numPartitions = 4
@@ -188,9 +194,9 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
       } finally {
         reader.shutdown()
       }
-      val splits = lifecycleManager.workerSnapshots(shuffleId).values().asScala
-        .map(_.getPrimaryPartitions().size()).sum
-      Assert.assertTrue(s"expected hard splits, got $splits locations", splits > numPartitions)
+      val observedHardSplits = hardSplits() - splitsBeforePush
+      Assert.assertTrue(s"expected worker HARD_SPLIT responses, got $observedHardSplits",
+        observedHardSplits > 0)
     } finally {
       client.shutdown()
       lifecycleManager.stop()

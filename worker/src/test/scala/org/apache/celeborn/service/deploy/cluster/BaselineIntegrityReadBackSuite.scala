@@ -121,6 +121,7 @@ class BaselineIntegrityReadBackSuite extends AnyFunSuite
           random.nextBytes(bytes)
           ByteBuffer.wrap(bytes).putInt(bytes.length).putInt(mapId).putInt(batch)
           expected(partition)((mapId, batch)) = bytes.toSeq
+          client.computeBatchCRC(shuffleId, mapId, 0, partition, bytes, 0, bytes.length)
           Assert.assertTrue(
             client.pushData(shuffleId, mapId, 0, partition, bytes, 0, bytes.length,
               numMappers, numPartitions) > 0)
