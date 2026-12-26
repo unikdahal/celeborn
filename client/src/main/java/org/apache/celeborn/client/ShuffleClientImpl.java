@@ -138,6 +138,7 @@ public class ShuffleClientImpl extends ShuffleClient {
   private boolean fetchExcludeWorkerOnFailureEnabled;
 
   private final ScheduledExecutorService pushDataRetryPool;
+  private final ConcurrentHashMap<Object, Runnable> pendingPushRetries = new ConcurrentHashMap<>();
   private final long pushRetryBackoffInitialMs;
   private final long pushRetryBackoffMaxMs;
   private final double pushRetryBackoffJitter;
@@ -357,6 +358,31 @@ public class ShuffleClientImpl extends ShuffleClient {
     pushDataRetryPool.schedule(retry, delayMs, TimeUnit.MILLISECONDS);
   }
 
+  // The scheduler also handles merged pushes. Track only single-batch retries so shutdown can
+  // release their payloads without running unrelated work or waiting for the backoff to expire.
+  private void schedulePushRetry(Runnable retry, long delayMs) {
+    Object key = new Object();
+    pendingPushRetries.put(key, retry);
+    if (shuttingDown) {
+      runPendingPushRetry(key);
+      return;
+    }
+    try {
+      scheduleRetry(() -> runPendingPushRetry(key), delayMs);
+    } catch (Throwable failure) {
+      pendingPushRetries.remove(key);
+      throw failure;
+    }
+  }
+
+  private void runPendingPushRetry(Object key) {
+    // Either shutdown or the scheduler takes ownership, never both.
+    Runnable retry = pendingPushRetries.remove(key);
+    if (retry != null) {
+      retry.run();
+    }
+  }
+
   private void submitRetryPushData(
       int shuffleId,
       ByteBuf body,
@@ -376,6 +402,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     final long delta = 50;
     long accumulatedTime = 0;
     while (!shuttingDown
+        && !batchRemovalStarted.get()
         && pushState.exception.get() == null
         && request.reviveStatus == StatusCode.REVIVE_INITIALIZED.getValue()
         && accumulatedTime <= reviveWaitTime) {
@@ -387,6 +414,9 @@ public class ShuffleClientImpl extends ShuffleClient {
         pushDataRpcResponseCallback.onFailure(e);
         return;
       }
+    }
+    if (batchRemovalStarted.get()) {
+      return;
     }
     if (shuttingDown || pushState.exception.get() != null || mapperEnded(shuffleId, mapId)) {
       if (batchRemovalStarted.compareAndSet(false, true)) {
@@ -1249,6 +1279,8 @@ public class ShuffleClientImpl extends ShuffleClient {
       pushState.addBatch(nextBatchId, bodyLength, loc.hostAndPushPort());
       batchAdded = true;
       if (rawPayload != null && shuffleIntegrityCheckEnabled) {
+        // Read plaintext before submission. A fast write and response can release the caller's
+        // buffer before sendPushData returns.
         pushState.addData(partitionId, rawPayload.duplicate());
       }
 
@@ -1288,7 +1320,7 @@ public class ShuffleClientImpl extends ShuffleClient {
             // HARD_SPLIT retries deliberately do not consume remainReviveTimes, so they need their
             // own counter to grow the backoff.
             int hardSplitRetryTimes = 0;
-            PartitionLocation latest = loc;
+            volatile PartitionLocation latest = loc;
             volatile Throwable hardSplitScheduleError;
             AtomicBoolean hardSplitRetryClaimed;
 
@@ -1314,6 +1346,10 @@ public class ShuffleClientImpl extends ShuffleClient {
 
             private void retryBatch(ReviveRequest request, long dueTime) {
               try {
+                if (shuttingDown) {
+                  finishBatch(true);
+                  return;
+                }
                 submitRetryPushData(
                     shuffleId,
                     body,
@@ -1347,6 +1383,13 @@ public class ShuffleClientImpl extends ShuffleClient {
 
             @Override
             public void onSuccess(ByteBuffer response) {
+              if (batchRemovalStarted.get()) {
+                return;
+              }
+              if (shuttingDown) {
+                finishBatch(true);
+                return;
+              }
               if (response.remaining() > 0) {
                 byte reason = response.get();
                 if (reason == StatusCode.SOFT_SPLIT.getValue()) {
@@ -1405,7 +1448,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                   // onFailure fallback if scheduleRetry throws after enqueueing the task.
                   AtomicBoolean retryClaimed = new AtomicBoolean(false);
                   try {
-                    scheduleRetry(
+                    schedulePushRetry(
                         () -> {
                           if (retryClaimed.compareAndSet(false, true)) {
                             retryBatch(reviveRequest, dueTime);
@@ -1475,6 +1518,12 @@ public class ShuffleClientImpl extends ShuffleClient {
                 return;
               }
               try {
+                if (shuttingDown) {
+                  if (priorRetry == null || priorRetry.compareAndSet(false, true)) {
+                    finishBatch(true);
+                  }
+                  return;
+                }
                 if (dataPushFailureTrackingEnabled) {
                   pushState.recordFailedBatch(latest.getUniqueId(), mapId, attemptId, nextBatchId);
                 }
@@ -1538,7 +1587,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                     priorRetry = new AtomicBoolean(false);
                   }
                   AtomicBoolean retryClaimed = priorRetry;
-                  scheduleRetry(
+                  schedulePushRetry(
                       () -> {
                         if (retryClaimed.compareAndSet(false, true)) {
                           retryBatch(reviveRequest, dueTime);
@@ -1645,6 +1694,10 @@ public class ShuffleClientImpl extends ShuffleClient {
       }
       final String mapKey = Utils.makeMapKey(shuffleId, mapId, attemptId);
       PushState pushState = getPushState(mapKey);
+      IOException previousFailure = pushState.exception.get();
+      if (previousFailure != null) {
+        throw previousFailure;
+      }
       final int nextBatchId = pushState.nextBatchId();
 
       final ByteBuf body;
@@ -2469,6 +2522,10 @@ public class ShuffleClientImpl extends ShuffleClient {
   @Override
   public void shutdown() {
     shuttingDown = true;
+    if (null != pushDataRetryPool) {
+      pushDataRetryPool.shutdown();
+    }
+    pendingPushRetries.keySet().forEach(this::runPendingPushRetry);
     if (null != reviveManager) {
       reviveManager.close();
     }
@@ -2480,9 +2537,6 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
     if (null != transportContext) {
       transportContext.close();
-    }
-    if (null != pushDataRetryPool) {
-      pushDataRetryPool.shutdown();
     }
     if (null != lifecycleManagerRef) {
       lifecycleManagerRef = null;

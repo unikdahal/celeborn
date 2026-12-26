@@ -58,7 +58,7 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
     shutdownMiniCluster()
   }
 
-  private def clientConf(app: String): CelebornConf = new CelebornConf()
+  private def clientConf: CelebornConf = new CelebornConf()
     .set(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:$masterPort")
     .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, CompressionCodec.LZ4.name)
     .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key, "true")
@@ -107,7 +107,7 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
 
   test("caller-owned direct buffers survive hard-split retries and are released once") {
     val app = s"raw-push-${System.nanoTime()}"
-    val conf = clientConf(app)
+    val conf = clientConf
     val lifecycleManager = new LifecycleManager(app, conf)
     val client = new ShuffleClientImpl(app, conf, UserIdentifier("mock", "mock"))
     client.setupLifecycleManagerRef(lifecycleManager.self)
@@ -170,7 +170,8 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
       // Reading to EOF validates CRC and byte counts with the lifecycle manager.
       val reader = new ShuffleClientImpl(app, conf, UserIdentifier("mock", "mock"))
       try {
-        reader.setupLifecycleManagerRef(lifecycleManager.self)
+        // Use the RPC codec to decode the protobuf integrity report at the lifecycle manager.
+        reader.setupLifecycleManagerRef(lifecycleManager.getHost, lifecycleManager.getPort)
         for (partition <- 0 until numPartitions) {
           val read = ByteBuffer.wrap(readPartition(reader, shuffleId, partition))
           val actual = scala.collection.mutable.Map[(Int, Int), Seq[Byte]]()

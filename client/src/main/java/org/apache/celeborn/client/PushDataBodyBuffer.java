@@ -28,6 +28,8 @@ import org.apache.celeborn.common.network.buffer.NettyManagedBuffer;
 /**
  * Owns one send reference. A synchronous transport failure can race with conversion or with
  * OutboundPush dropping the write. Only a still-pending reference can be reclaimed by the sender.
+ * The sender retains the buffer while pending, before submission. The outbound wrapper may
+ * retain it again only after conversion has claimed it for encoding.
  */
 final class PushDataBodyBuffer extends NettyManagedBuffer {
   private static final int PENDING = 0;

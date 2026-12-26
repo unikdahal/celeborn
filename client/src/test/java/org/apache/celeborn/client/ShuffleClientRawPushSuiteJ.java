@@ -28,7 +28,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
@@ -269,11 +271,12 @@ public class ShuffleClientRawPushSuiteJ {
     setup(0, false);
     ByteBuffer data = directPayload(4096, 7);
     data.position(5);
+    data.limit(4090);
     AtomicInteger releases = new AtomicInteger();
 
     int pushed = push(data, releases::incrementAndGet);
 
-    assertEquals(HEADER_SIZE + 4091, pushed);
+    assertEquals(HEADER_SIZE + 4085, pushed);
     assertEquals("payload must not be released while it is queued", 0, releases.get());
     transportClient.respond(0);
     assertEquals("payload must not be released while the write holds it", 0, releases.get());
@@ -281,6 +284,7 @@ public class ShuffleClientRawPushSuiteJ {
     assertEquals(1, releases.get());
     assertArrayEquals(expectedBody(1, data), tail(written, pushed));
     assertEquals("the caller's position must not move", 5, data.position());
+    assertEquals(4090, data.limit());
   }
 
   @Test
@@ -398,10 +402,10 @@ public class ShuffleClientRawPushSuiteJ {
 
     push(directPayload(100, 1), releases::incrementAndGet);
     completeWrite();
-    shuffleClient.shutdown();
+    rejectRetry = true;
     transportClient.respond(0, StatusCode.HARD_SPLIT.getValue());
     assertEquals(1, releases.get());
-    shuffleClient = null;
+    assertTrue(state().exception.get().getCause() instanceof RejectedExecutionException);
   }
 
   @Test
@@ -425,11 +429,15 @@ public class ShuffleClientRawPushSuiteJ {
               }
             }));
     ByteBuffer data = directPayload(64, 3);
+    CommitMetadata expected = new CommitMetadata();
+    expected.addData(data.duplicate());
     AtomicInteger releases = new AtomicInteger();
 
     int pushed = push(data, releases::incrementAndGet);
     assertEquals(1, releases.get());
 
+    assertEquals(expected.getChecksum(), state().getCRC32PerPartition(true, 1)[0]);
+    assertEquals(64L, state().getBytesWrittenPerPartition(true, 1)[0]);
     ByteBuffer encrypted = ByteBuffer.allocate(64);
     for (int i = 0; i < 64; i++) {
       encrypted.put(i, (byte) ~data.get(i));
@@ -459,7 +467,8 @@ public class ShuffleClientRawPushSuiteJ {
 
   @Test
   public void testSubmissionFailureAfterEncodingDoesNotReleaseQueuedWrite() throws Exception {
-    setup(0, false);
+    setup(2, false);
+    captureRetry = true;
     AtomicInteger releases = new AtomicInteger();
     transportClient.submissionError = new AssertionError("after handoff");
     transportClient.failAfterSubmission = true;
@@ -467,8 +476,24 @@ public class ShuffleClientRawPushSuiteJ {
     assertEquals(0, releases.get());
     completeWrite();
     assertEquals(1, releases.get());
-    transportClient.respond(0);
+    transportClient.respond(0, StatusCode.HARD_SPLIT.getValue());
+    assertNull(pendingRetry);
+    assertEquals(1, releases.get());
     assertFalse(state().limitZeroInFlight());
+  }
+
+  @Test
+  public void testLateMapperEndAfterSubmissionFailureIsIgnored() throws Exception {
+    setup(1, false);
+    AtomicInteger releases = new AtomicInteger();
+    transportClient.submissionError = new AssertionError("after handoff");
+    transportClient.failAfterSubmission = true;
+    assertThrows(AssertionError.class, () -> push(directPayload(8, 1), releases::incrementAndGet));
+    transportClient.respond(0, StatusCode.MAP_ENDED.getValue());
+    assertFalse(shuffleClient.mapperEnded(SHUFFLE_ID, MAP_ID));
+    assertEquals(0, releases.get());
+    completeWrite();
+    assertEquals(1, releases.get());
   }
 
   @Test
@@ -511,7 +536,31 @@ public class ShuffleClientRawPushSuiteJ {
   }
 
   @Test(timeout = 10000)
-  public void testPendingReviveStopsWaitingAfterShutdown() throws Exception {
+  public void testResponsesDuringFactoryCloseDoNotRevive() throws Exception {
+    setup(2, false);
+    captureRetry = true;
+    AtomicInteger releases = new AtomicInteger();
+    push(directPayload(8, 1), releases::incrementAndGet);
+    push(directPayload(8, 2), releases::incrementAndGet);
+    completeWrite();
+    completeWrite();
+    doAnswer(
+            invocation -> {
+              transportClient.respond(0, StatusCode.HARD_SPLIT.getValue());
+              transportClient.handler.channelInactive();
+              return null;
+            })
+        .when(shuffleClient.dataClientFactory)
+        .close();
+
+    shuffleClient.shutdown();
+    shuffleClient = null;
+    assertNull(pendingRetry);
+    assertEquals(2, releases.get());
+  }
+
+  @Test
+  public void testShutdownReleasesPendingRetryBeforeBackoffExpires() throws Exception {
     setup(2, false);
     captureRetry = true;
     AtomicInteger releases = new AtomicInteger();
@@ -520,6 +569,7 @@ public class ShuffleClientRawPushSuiteJ {
     transportClient.respond(0, StatusCode.HARD_SPLIT.getValue());
     shuffleClient.shutdown();
     shuffleClient = null;
+    assertEquals(1, releases.get());
     pendingRetry.run();
     assertEquals(1, releases.get());
     assertEquals(1, transportClient.requestIds.size());
@@ -529,6 +579,8 @@ public class ShuffleClientRawPushSuiteJ {
   public void testAdmissionAndEncryptionFailuresLeaveCrcUntouched() throws Exception {
     setup(0, false);
     AtomicInteger releases = new AtomicInteger();
+    CryptoHandler crypto = mock(CryptoHandler.class);
+    shuffleClient.setupCryptoHandler(Optional.of(crypto));
     IOException previous = new IOException("previous push");
     state().exception.set(previous);
     assertSame(
@@ -536,10 +588,9 @@ public class ShuffleClientRawPushSuiteJ {
         assertThrows(
             IOException.class, () -> push(directPayload(32, 1), releases::incrementAndGet)));
     state().exception.set(null);
-    CryptoHandler crypto = mock(CryptoHandler.class);
+    verifyNoInteractions(crypto);
     IOException encryption = new IOException("encryption failed");
     when(crypto.encrypt(any(byte[].class), anyInt(), anyInt())).thenThrow(encryption);
-    shuffleClient.setupCryptoHandler(Optional.of(crypto));
     assertSame(
         encryption,
         assertThrows(
@@ -571,6 +622,7 @@ public class ShuffleClientRawPushSuiteJ {
       assertEquals(expected.getChecksum(), state().getCRC32PerPartition(true, 1)[0]);
       assertEquals(expected.getBytes(), state().getBytesWrittenPerPartition(true, 1)[0]);
     }
+    assertThrows(IllegalArgumentException.class, () -> ShuffleClient.rawBatchSize(-1));
     assertThrows(
         IllegalArgumentException.class, () -> ShuffleClient.rawBatchSize(Integer.MAX_VALUE));
   }
