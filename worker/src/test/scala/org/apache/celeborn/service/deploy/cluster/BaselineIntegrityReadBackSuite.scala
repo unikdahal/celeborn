@@ -82,7 +82,7 @@ class BaselineIntegrityReadBackSuite extends AnyFunSuite
       null,
       null,
       metricsCallback,
-      false)
+      true)
     try {
       val out = new ByteArrayOutputStream()
       val chunk = new Array[Byte](64 * 1024)
