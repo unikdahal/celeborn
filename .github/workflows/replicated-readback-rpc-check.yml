@@ -1,0 +1,51 @@
+name: Replicated shuffle integrity controls
+on:
+  push:
+    branches: ['ci/replicated-readback-rpc-check']
+permissions:
+  contents: read
+jobs:
+  readback:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: Clean main control
+            clean: true
+            suite: BaselineIntegrityReadBackSuite
+          - case: Zero-copy over Netty RPC
+            clean: false
+            suite: RawPushDataReadWriteSuite
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out pinned clean main
+        if: matrix.clean
+        uses: actions/checkout@v4
+        with:
+          ref: 5c4a023b6f2efa99a12237842e9b74e3032e3345
+          path: baseline
+          persist-credentials: false
+      - name: Add only the control test to clean main
+        if: matrix.clean
+        run: cp 'worker/src/test/scala/org/apache/celeborn/service/deploy/cluster/BaselineIntegrityReadBackSuite.scala' 'baseline/worker/src/test/scala/org/apache/celeborn/service/deploy/cluster/'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: maven
+      - name: Run integrity-enabled readback
+        env:
+          CHECKOUT: ${{ matrix.clean && 'baseline' || '.' }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          cd "$CHECKOUT"
+          unrelated=master/src/test/java/org/apache/celeborn/service/deploy/master/clustermeta/ha/StateMachineApplyLagSuiteJ.java
+          if test -f "$unrelated"; then mv "$unrelated" "$RUNNER_TEMP/"; fi
+          build/mvn -B -ntp -pl worker -am -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false "-DwildcardSuites=org.apache.celeborn.service.deploy.cluster.$SUITE" test
+          grep -F "$SUITE:" worker/target/surefire-reports/TestSuite.txt
+          grep -E 'Tests: succeeded [1-9]' worker/target/surefire-reports/TestSuite.txt

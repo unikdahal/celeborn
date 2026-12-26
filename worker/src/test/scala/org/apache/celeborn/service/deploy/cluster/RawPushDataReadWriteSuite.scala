@@ -167,10 +167,10 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
       Assert.assertEquals(0, doubleReleases.get())
       Assert.assertEquals(0, pending.get())
 
-      // Reading to EOF validates CRC and byte counts with the lifecycle manager.
+      // Resolve the endpoint in the reader's own RPC environment to use the Netty wire path.
       val reader = new ShuffleClientImpl(app, conf, UserIdentifier("mock", "mock"))
       try {
-        reader.setupLifecycleManagerRef(lifecycleManager.self)
+        reader.setupLifecycleManagerRef(lifecycleManager.getHost, lifecycleManager.getPort)
         for (partition <- 0 until numPartitions) {
           val read = ByteBuffer.wrap(readPartition(reader, shuffleId, partition))
           val actual = scala.collection.mutable.Map[(Int, Int), Seq[Byte]]()
