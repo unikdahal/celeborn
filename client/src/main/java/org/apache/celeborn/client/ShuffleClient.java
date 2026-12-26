@@ -305,8 +305,8 @@ public abstract class ShuffleClient {
    * enabled, the batch is encrypted into a new buffer. The position and limit of {@code data} are
    * not modified.
    *
-   * <p>Each call sends a separate batch without merging. Batch small payloads before calling.
-   * An empty buffer still sends a batch with a 16-byte header unless the mapper has ended.
+   * <p>Each call sends a separate batch without merging. Batch small payloads before calling. An
+   * empty buffer still sends a batch with a 16-byte header unless the mapper has ended.
    *
    * <p><b>Compression:</b> Use one encoding throughout the shuffle. Do not mix these batches with
    * client-compressed pushes. The wire format has no per-batch compression flag. With a codec
@@ -331,8 +331,8 @@ public abstract class ShuffleClient {
    * @param numMappers the number map tasks in the shuffle
    * @param numPartitions the number of partitions in the shuffle
    * @param releaseCallback non-null callback run once the client no longer references the payload
-   * @return header size plus payload length (after encryption if enabled), or 0 if the mapper
-   *     has already ended
+   * @return header size plus payload length (after encryption if enabled), or 0 if the mapper has
+   *     already ended
    * @throws IOException if the batch cannot be pushed
    * @throws UnsupportedOperationException if this client does not support caller-owned buffers
    */

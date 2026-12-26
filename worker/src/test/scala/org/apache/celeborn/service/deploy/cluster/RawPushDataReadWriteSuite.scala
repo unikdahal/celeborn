@@ -186,12 +186,15 @@ class RawPushDataReadWriteSuite extends AnyFunSuite
           }
           Assert.assertEquals(s"partition $partition", expected(partition), actual)
         }
+        // Stage completion clears live worker allocations. Check the committed files we read.
+        val groups = reader.updateFileGroup(shuffleId, 0).partitionGroups
+        val locations = groups.values().asScala.map(_.size()).sum
+        Assert.assertTrue(
+          s"expected hard splits, got $locations locations",
+          locations > numPartitions)
       } finally {
         reader.shutdown()
       }
-      val splits = lifecycleManager.workerSnapshots(shuffleId).values().asScala
-        .map(_.getPrimaryPartitions().size()).sum
-      Assert.assertTrue(s"expected hard splits, got $splits locations", splits > numPartitions)
     } finally {
       client.shutdown()
       lifecycleManager.stop()
