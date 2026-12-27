@@ -212,6 +212,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     // Enqueue a message that tells the message loops to stop.
     receivers.offer(PoisonPill)
     if (endpointVerifierSeparate) {
+      // Must clear the flag before signaling so a waking loop exits immediately.
       endpointVerifierMessageLoopRunning = false
       verifierReady.offer(java.lang.Boolean.TRUE)
     }
@@ -309,9 +310,13 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
         case _: InterruptedException => // exit
         case t: Throwable =>
           try {
-            // Re-submit a PriorityMessageLoop so that Dispatcher will still work if
-            // UncaughtExceptionHandler decides to not kill JVM.
-            threadpool.execute(new EndpointVerifierMessageLoop)
+            // Re-submit EndpointVerifierMessageLoop so that Dispatcher will still work if
+            // UncaughtExceptionHandler decides to not kill JVM. Re-signal verifierReady so
+            // any messages left in the inbox after the fatal error are not stranded.
+            if (endpointVerifierMessageLoopRunning) {
+              verifierReady.offer(java.lang.Boolean.TRUE)
+              threadpool.execute(new EndpointVerifierMessageLoop)
+            }
           } finally {
             throw t
           }

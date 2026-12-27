@@ -265,19 +265,33 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     val localEnv = createRpcEnv(conf, "local", 0, clientMode = true)
     val anotherEnv = createRpcEnv(conf, "remote", 0, clientMode = true)
     try {
-      localEnv.setupEndpointRef(anotherEnv.address, RpcEndpointVerifier.NAME)
       val address = RpcEndpointAddress(anotherEnv.address, RpcEndpointVerifier.NAME)
-      val requests = (1 to 128).map(_ => localEnv.asyncSetupEndpointRefByAddr(address))
-      requests.foreach { request =>
-        assert(Await.result(request, 10.seconds).name == RpcEndpointVerifier.NAME)
+      failAfter(10.seconds) {
+        localEnv.setupEndpointRef(anotherEnv.address, RpcEndpointVerifier.NAME)
+        val deadline = 10.seconds.fromNow
+        val requests = (1 to 128).map(_ => localEnv.asyncSetupEndpointRefByAddr(address))
+        requests.foreach { request =>
+          assert(
+            Await.result(request, deadline.timeLeft.max(Duration.Zero)).name ==
+              RpcEndpointVerifier.NAME)
+        }
+        // Exercise waking EndpointVerifierMessageLoop after it parks on an empty inbox.
+        Thread.sleep(20)
+        (1 to 4).foreach { _ =>
+          assert(
+            localEnv.setupEndpointRef(anotherEnv.address, RpcEndpointVerifier.NAME).name ==
+              RpcEndpointVerifier.NAME)
+        }
       }
       assert(
         anotherEnv.asInstanceOf[NettyRpcEnv].dispatcher.testProcessEndpointVerifierSeparateResult)
     } finally {
-      anotherEnv.shutdown()
-      anotherEnv.awaitTermination()
-      localEnv.shutdown()
-      localEnv.awaitTermination()
+      failAfter(10.seconds) {
+        anotherEnv.shutdown()
+        anotherEnv.awaitTermination()
+        localEnv.shutdown()
+        localEnv.awaitTermination()
+      }
     }
   }
 
