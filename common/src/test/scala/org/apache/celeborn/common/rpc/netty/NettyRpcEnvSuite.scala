@@ -17,13 +17,13 @@
 
 package org.apache.celeborn.common.rpc.netty
 
-import java.util.concurrent.{ExecutionException, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{CountDownLatch, ExecutionException, LinkedBlockingQueue, TimeUnit}
 
-import scala.concurrent.Await
+import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration._
 
 import com.google.common.base.Throwables
-import org.mockito.Mockito.mock
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 
 import org.apache.celeborn.common.CelebornConf
@@ -268,12 +268,9 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       val address = RpcEndpointAddress(anotherEnv.address, RpcEndpointVerifier.NAME)
       failAfter(10.seconds) {
         localEnv.setupEndpointRef(anotherEnv.address, RpcEndpointVerifier.NAME)
-        val deadline = 10.seconds.fromNow
         val requests = (1 to 128).map(_ => localEnv.asyncSetupEndpointRefByAddr(address))
         requests.foreach { request =>
-          assert(
-            Await.result(request, deadline.timeLeft.max(Duration.Zero)).name ==
-              RpcEndpointVerifier.NAME)
+          assert(Await.result(request, 10.seconds).name == RpcEndpointVerifier.NAME)
         }
         // Exercise waking EndpointVerifierMessageLoop after it parks on an empty inbox.
         Thread.sleep(20)
@@ -286,12 +283,96 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       assert(
         anotherEnv.asInstanceOf[NettyRpcEnv].dispatcher.testProcessEndpointVerifierSeparateResult)
     } finally {
+      anotherEnv.shutdown()
+      localEnv.shutdown()
       failAfter(10.seconds) {
-        anotherEnv.shutdown()
         anotherEnv.awaitTermination()
-        localEnv.shutdown()
         localEnv.awaitTermination()
       }
+    }
+  }
+
+  test("EndpointVerifierMessageLoop wakes without polling and recovers after fatal errors") {
+    val conf = new CelebornConf()
+    val config = RpcEnvConfig(
+      conf,
+      "test",
+      transportModule,
+      "localhost",
+      "localhost",
+      0,
+      2,
+      Role.CLIENT,
+      None,
+      None)
+    val mockEnv = mock(classOf[NettyRpcEnv])
+    when(mockEnv.celebornConf).thenReturn(conf)
+    when(mockEnv.config).thenReturn(config)
+    when(mockEnv.address).thenReturn(RpcAddress("localhost", 12345))
+    val rpcSource = new RpcSource(conf, Role.CLIENT)
+    val dispatcher = new Dispatcher(mockEnv, rpcSource)
+
+    val blockedEntered = new CountDownLatch(1)
+    val releaseBlocked = new CountDownLatch(1)
+    val verifierRef = dispatcher.registerRpcEndpoint(
+      RpcEndpointVerifier.NAME,
+      new RpcEndpoint {
+        override val rpcEnv: RpcEnv = mockEnv
+
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case "block" =>
+            blockedEntered.countDown()
+            releaseBlocked.await(10, TimeUnit.SECONDS)
+            context.reply("unblocked")
+          case "fatal" =>
+            // scalastyle:off throwerror
+            throw new StackOverflowError("simulated verifier fatal error")
+            // scalastyle:on throwerror
+          case n: Int =>
+            context.reply(n)
+        }
+      })
+
+    def askLocal(content: Any): Promise[Any] = {
+      val p = Promise[Any]()
+      dispatcher.postLocalMessage(new RequestMessage(mockEnv.address, verifierRef, content), p)
+      p
+    }
+
+    try {
+      // 100 sequential in-process lookups would take ~5s under 50ms polling.
+      failAfter(2.seconds) {
+        (1 to 100).foreach { i =>
+          assert(Await.result(askLocal(i).future, 2.seconds) === i)
+        }
+      }
+
+      // Block the verifier loop, queue two fatal errors followed by a normal message,
+      // then release so the pending token cannot mask stranding after the second failure.
+      val blocked = askLocal("block")
+      assert(blockedEntered.await(10, TimeUnit.SECONDS))
+      val fatal1 = askLocal("fatal")
+      val fatal2 = askLocal("fatal")
+      val afterFatal = askLocal(42)
+      releaseBlocked.countDown()
+
+      failAfter(10.seconds) {
+        assert(Await.result(blocked.future, 10.seconds) === "unblocked")
+        intercept[StackOverflowError] {
+          Await.result(fatal1.future, 10.seconds)
+        }
+        intercept[StackOverflowError] {
+          Await.result(fatal2.future, 10.seconds)
+        }
+        assert(Await.result(afterFatal.future, 10.seconds) === 42)
+      }
+    } finally {
+      releaseBlocked.countDown()
+      dispatcher.stop()
+      failAfter(10.seconds) {
+        dispatcher.awaitTermination()
+      }
+      rpcSource.destroy()
     }
   }
 

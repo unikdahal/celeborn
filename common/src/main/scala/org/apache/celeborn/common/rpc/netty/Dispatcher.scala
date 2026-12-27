@@ -212,7 +212,8 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     // Enqueue a message that tells the message loops to stop.
     receivers.offer(PoisonPill)
     if (endpointVerifierSeparate) {
-      // Must clear the flag before signaling so a waking loop exits immediately.
+      // Must clear the flag before signaling; otherwise the loop can park in take()
+      // after seeing true and hang awaitTermination().
       endpointVerifierMessageLoopRunning = false
       verifierReady.offer(java.lang.Boolean.TRUE)
     }
@@ -302,7 +303,11 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
             try {
               verifier.inbox.process(Dispatcher.this)
             } catch {
-              case NonFatal(e) => logError(e.getMessage, e)
+              case NonFatal(e) =>
+                logError(e.getMessage, e)
+                // Re-signal so any messages left in the inbox after an unexpected
+                // mid-drain failure (e.g. from metrics.update) are not stranded.
+                verifierReady.offer(java.lang.Boolean.TRUE)
             }
           }
         }
