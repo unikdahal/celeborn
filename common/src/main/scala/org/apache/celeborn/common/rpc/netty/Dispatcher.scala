@@ -55,8 +55,11 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     nettyEnv.celebornConf.endpointVerifierSeparateEnabled
   private val testProcessEndpointVerifierSeparate: Boolean =
     nettyEnv.celebornConf.testProcessEndpointVerifierSeparate
-  private var endpointVerifierMessageLoopRunning: Boolean = true
-  private var rpcEndpointVerifier: EndpointData = _
+  // Inbox.process drains all queued messages; coalesce notifications for the
+  // dedicated verifier without polling or retaining one entry per lookup.
+  private val verifierReady = new ArrayBlockingQueue[java.lang.Boolean](1)
+  @volatile private var endpointVerifierMessageLoopRunning: Boolean = true
+  @volatile private var rpcEndpointVerifier: EndpointData = _
   private val CURRENT_RUNNABLE: ThreadLocal[Runnable] = new ThreadLocal[Runnable]
   private[netty] var testProcessEndpointVerifierSeparateResult: Boolean = false
 
@@ -81,6 +84,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       endpointRefs.put(data.endpoint, data.ref)
       if (endpointVerifierSeparate && RpcEndpointVerifier.NAME.equals(name)) {
         rpcEndpointVerifier = data
+        verifierReady.offer(java.lang.Boolean.TRUE)
       } else {
         receivers.offer(data) // for the OnStart message
       }
@@ -185,7 +189,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       } else {
         data.inbox.post(message)
         if (endpointVerifierSeparate && RpcEndpointVerifier.NAME.equals(endpointName)) {
-          // RpcEndpointVerifier's message will process by EndpointVerifierMessageLoop, so do noting here
+          verifierReady.offer(java.lang.Boolean.TRUE)
         } else {
           receivers.offer(data)
         }
@@ -208,7 +212,10 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     // Enqueue a message that tells the message loops to stop.
     receivers.offer(PoisonPill)
     if (endpointVerifierSeparate) {
+      // Must clear the flag before signaling; otherwise the loop can park in take()
+      // after seeing true and hang awaitTermination().
       endpointVerifierMessageLoopRunning = false
+      verifierReady.offer(java.lang.Boolean.TRUE)
     }
     threadpool.shutdown()
   }
@@ -290,13 +297,17 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       try {
         CURRENT_RUNNABLE.set(this)
         while (endpointVerifierMessageLoopRunning) {
-          if (rpcEndpointVerifier == null || rpcEndpointVerifier.inbox.isEmpty) {
-            TimeUnit.MILLISECONDS.sleep(50)
-          } else {
+          verifierReady.take()
+          val verifier = rpcEndpointVerifier
+          if (endpointVerifierMessageLoopRunning && verifier != null) {
             try {
-              rpcEndpointVerifier.inbox.process(Dispatcher.this)
+              verifier.inbox.process(Dispatcher.this)
             } catch {
-              case NonFatal(e) => logError(e.getMessage, e)
+              case NonFatal(e) =>
+                logError(e.getMessage, e)
+                // Re-signal so any messages left in the inbox after an unexpected
+                // mid-drain failure (e.g. from metrics.update) are not stranded.
+                verifierReady.offer(java.lang.Boolean.TRUE)
             }
           }
         }
@@ -304,9 +315,13 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
         case _: InterruptedException => // exit
         case t: Throwable =>
           try {
-            // Re-submit a PriorityMessageLoop so that Dispatcher will still work if
-            // UncaughtExceptionHandler decides to not kill JVM.
-            threadpool.execute(new EndpointVerifierMessageLoop)
+            // Re-submit EndpointVerifierMessageLoop so that Dispatcher will still work if
+            // UncaughtExceptionHandler decides to not kill JVM. Re-signal verifierReady so
+            // any messages left in the inbox after the fatal error are not stranded.
+            if (endpointVerifierMessageLoopRunning) {
+              verifierReady.offer(java.lang.Boolean.TRUE)
+              threadpool.execute(new EndpointVerifierMessageLoop)
+            }
           } finally {
             throw t
           }
