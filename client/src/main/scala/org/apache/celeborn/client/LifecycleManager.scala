@@ -573,17 +573,18 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       workers: util.Set[WorkerInfo],
       shuffleId: Int,
       connectFailedWorkers: ShuffleFailedWorkers): Unit = {
+    val completion = new RpcCompletion
     val futures = new util.LinkedList[(Future[RpcEndpointRef], WorkerInfo)]()
     workers.asScala foreach { workerInfo =>
       val future = workerRpcEnvInUse.asyncSetupEndpointRefByAddr(RpcEndpointAddress(
         RpcAddress.apply(workerInfo.host, workerInfo.rpcPort),
         WORKER_EP))
-      futures.add((future, workerInfo))
+      futures.add((completion.track(future), workerInfo))
     }
 
-    var timeout = rpcAskTimeoutMs
-    val delta = 50
-    while (timeout > 0 && !futures.isEmpty) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(rpcAskTimeoutMs)
+    var pending = !futures.isEmpty
+    while (pending) {
       val iter = futures.iterator
       while (iter.hasNext) {
         val (future, workerInfo) = iter.next()
@@ -603,10 +604,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         }
       }
 
-      if (!futures.isEmpty) {
-        Thread.sleep(delta)
-        timeout -= delta
-      }
+      pending = !futures.isEmpty && completion.awaitChange(deadline)
     }
     if (!futures.isEmpty) {
       val iter = futures.iterator()
@@ -1325,6 +1323,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     val workerPartitionLocations = slots.asScala.filter(p => !p._2._1.isEmpty || !p._2._2.isEmpty)
 
     val (locsWithNullEndpoint, locs) = workerPartitionLocations.partition(_._1.endpoint == null)
+    val completion = new RpcCompletion
     val futures = new LinkedBlockingQueue[(Future[ReserveSlotsResponse], WorkerInfo)]()
     val outFutures = locs.map { case (workerInfo, (primaryLocations, replicaLocations)) =>
       Future {
@@ -1342,7 +1341,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
             conf.pushDataTimeoutMs,
             partitionSplitEnabled = true,
             isSegmentGranularityVisible = isSegmentGranularityVisible))
-        futures.add((future, workerInfo))
+        futures.add((completion.track(future), workerInfo))
       }(ec)
     }
     val cbf =
@@ -1351,9 +1350,9 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     val futureSeq = Future.sequence(outFutures)(cbf, ec)
     awaitResult(futureSeq, Duration.Inf)
 
-    var timeout = rpcAskTimeoutMs
-    val delta = 50
-    while (timeout >= 0 && !futures.isEmpty) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(rpcAskTimeoutMs)
+    var pending = !futures.isEmpty
+    while (pending) {
       val iter = futures.iterator()
       while (iter.hasNext) {
         val (future, workerInfo) = iter.next()
@@ -1382,10 +1381,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         }
       }
 
-      if (!futures.isEmpty) {
-        Thread.sleep(delta)
-      }
-      timeout = timeout - delta
+      pending = !futures.isEmpty && completion.awaitChange(deadline)
     }
 
     val iter = futures.iterator()

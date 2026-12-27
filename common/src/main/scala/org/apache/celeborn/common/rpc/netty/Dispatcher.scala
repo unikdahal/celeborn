@@ -55,8 +55,11 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     nettyEnv.celebornConf.endpointVerifierSeparateEnabled
   private val testProcessEndpointVerifierSeparate: Boolean =
     nettyEnv.celebornConf.testProcessEndpointVerifierSeparate
-  private var endpointVerifierMessageLoopRunning: Boolean = true
-  private var rpcEndpointVerifier: EndpointData = _
+  // Inbox.process drains all queued messages. Coalesce notifications for the
+  // dedicated verifier without polling or retaining one entry per lookup.
+  private val verifierReady = new ArrayBlockingQueue[java.lang.Boolean](1)
+  @volatile private var endpointVerifierMessageLoopRunning: Boolean = true
+  @volatile private var rpcEndpointVerifier: EndpointData = _
   private val CURRENT_RUNNABLE: ThreadLocal[Runnable] = new ThreadLocal[Runnable]
   private[netty] var testProcessEndpointVerifierSeparateResult: Boolean = false
 
@@ -81,6 +84,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       endpointRefs.put(data.endpoint, data.ref)
       if (endpointVerifierSeparate && RpcEndpointVerifier.NAME.equals(name)) {
         rpcEndpointVerifier = data
+        verifierReady.offer(java.lang.Boolean.TRUE)
       } else {
         receivers.offer(data) // for the OnStart message
       }
@@ -187,7 +191,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       } else {
         data.inbox.post(message)
         if (endpointVerifierSeparate && RpcEndpointVerifier.NAME.equals(endpointName)) {
-          // RpcEndpointVerifier's message will process by EndpointVerifierMessageLoop, so do noting here
+          verifierReady.offer(java.lang.Boolean.TRUE)
         } else {
           receivers.offer(data)
         }
@@ -211,6 +215,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     receivers.offer(PoisonPill)
     if (endpointVerifierSeparate) {
       endpointVerifierMessageLoopRunning = false
+      verifierReady.offer(java.lang.Boolean.TRUE)
     }
     threadpool.shutdown()
   }
@@ -292,9 +297,8 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       try {
         CURRENT_RUNNABLE.set(this)
         while (endpointVerifierMessageLoopRunning) {
-          if (rpcEndpointVerifier == null || rpcEndpointVerifier.inbox.isEmpty) {
-            TimeUnit.MILLISECONDS.sleep(50)
-          } else {
+          verifierReady.take()
+          if (endpointVerifierMessageLoopRunning) {
             try {
               rpcEndpointVerifier.inbox.process(Dispatcher.this)
             } catch {

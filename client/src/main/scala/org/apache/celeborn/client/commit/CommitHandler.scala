@@ -28,7 +28,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 
-import org.apache.celeborn.client.{ShuffleCommittedInfo, WorkerStatusTracker}
+import org.apache.celeborn.client.{RpcCompletion, ShuffleCommittedInfo, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.{ShuffleFailedWorkers, ShuffleFileGroups, ShufflePushFailedBatches}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
@@ -246,16 +246,18 @@ abstract class CommitHandler(
       params: ArrayBuffer[CommitFilesParam],
       commitFilesFailedWorkers: ShuffleFailedWorkers): Unit = {
 
+    val completion = new RpcCompletion
+
     def retryCommitFiles(status: CommitFutureWithStatus, currentTime: Long): Unit = {
       status.retriedTimes = status.retriedTimes + 1
       status.startTime = currentTime
       val mockFailure = status.message.mockFailure && (status.retriedTimes < maxRetries)
       val msg =
         status.message.copy(mockFailure = mockFailure)
-      status.future = commitFiles(
+      status.future = completion.track(commitFiles(
         status.workerInfo,
         msg,
-        isRetry = true)
+        isRetry = true))
     }
 
     def createFailResponse(status: CommitFutureWithStatus): CommitFilesResponse = {
@@ -319,7 +321,7 @@ abstract class CommitHandler(
           getMapperAttempts(shuffleId),
           commitEpoch.incrementAndGet(),
           mockCommitFilesFailure)
-        val future = commitFiles(param.worker, msg)
+        val future = completion.track(commitFiles(param.worker, msg))
 
         futures.add(CommitFutureWithStatus(future, msg, param.worker, 1, startTime))
       }(ec)
@@ -331,9 +333,9 @@ abstract class CommitHandler(
     awaitResult(futureSeq, Duration.Inf)
 
     val timeout = clientRpcCommitFilesAskTimeout.duration.toMillis
-    var remainingTime = timeout * maxRetries
-    val delta = 50
-    while (remainingTime >= 0 && !futures.isEmpty) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout * maxRetries)
+    var pending = !futures.isEmpty
+    while (pending) {
       val currentTime = System.currentTimeMillis()
       val iter = futures.iterator()
       while (iter.hasNext) {
@@ -414,10 +416,7 @@ abstract class CommitHandler(
         }
       }
 
-      if (!futures.isEmpty) {
-        Thread.sleep(delta)
-      }
-      remainingTime -= delta
+      pending = !futures.isEmpty && completion.awaitChange(deadline)
     }
 
     val iter = futures.iterator()

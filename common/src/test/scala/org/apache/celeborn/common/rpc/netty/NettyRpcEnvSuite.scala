@@ -199,6 +199,11 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     val anotherEnv = createRpcEnv(conf, "remote", 0, clientMode = true)
     try {
       localEnv.setupEndpointRef(anotherEnv.address, RpcEndpointVerifier.NAME)
+      val address = RpcEndpointAddress(anotherEnv.address, RpcEndpointVerifier.NAME)
+      val requests = (1 to 128).map(_ => localEnv.asyncSetupEndpointRefByAddr(address))
+      requests.foreach { request =>
+        assert(scala.concurrent.Await.result(request, 10.seconds).name == RpcEndpointVerifier.NAME)
+      }
       assert(
         anotherEnv.asInstanceOf[NettyRpcEnv].dispatcher.testProcessEndpointVerifierSeparateResult)
     } finally {
