@@ -1,0 +1,34 @@
+name: Retained shuffle
+on:
+  push:
+    branches: [feat/retained-shuffle-0.7.0-zero-copy]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MAVEN_OPTS: -Xmx3g
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17.0.21+2'
+          cache: maven
+      - name: Verify retained identities, leases, RPCs and endpoint lookup
+        run: |
+          mvn -B -ntp -C -pl client -am -Pspark-3.5 -Dscalastyle.skip=true -Dspotless.check.skip=true \
+            -DwildcardSuites=org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
+            -Dtest=RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+          grep RetainedApplicationSuite common/target/surefire-reports/TestSuite.txt
+          grep NettyRpcEnvSuite common/target/surefire-reports/TestSuite.txt
+          grep RpcCompletionSuite client/target/surefire-reports/TestSuite.txt
+      - name: Package the Spark 3.5 client, master and worker
+        run: |
+          mvn -B -ntp -C -pl client-spark/spark-3-shaded,master,worker -am -Pspark-3.5 \
+            -DskipTests -Dscalastyle.skip=true -Dspotless.check.skip=true package

@@ -134,6 +134,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private val mockDestroyFailure = conf.testMockDestroySlotsFailure
   private val authEnabled = conf.authEnabledOnClient
   private var applicationMeta: ApplicationMeta = _
+  private val retained = RetainedApplication.reserved(appUniqueId)
+  require(!retained || (authEnabled && !conf.applicationUnregisterEnabled),
+    "Retained shuffles require SASL and master-managed expiry")
+  private val retainedSecret = if (retained) Some(RetainedApplication.password(appUniqueId)) else None
   @VisibleForTesting
   def workerSnapshots(shuffleId: Int): util.Map[String, ShufflePartitionLocationInfo] =
     shuffleAllocatedWorkers.get(shuffleId)
@@ -195,7 +199,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private var workerRpcEnvInUse = rpcEnv
   if (authEnabled) {
     logInfo(s"Authentication is enabled; setting up master and worker RPC environments")
-    val appSecret = createSecret()
+    val appSecret = retainedSecret.getOrElse(createSecret())
     applicationMeta = ApplicationMeta(appUniqueId, appSecret)
     val registrationInfo = new RegistrationInfo()
     masterRpcEnvInUse =
@@ -208,7 +212,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         Role.CLIENT,
         createRpcSecurityContext(
           appSecret,
-          addClientRegistrationBootstrap = true,
+          addClientRegistrationBootstrap = !retained,
           Some(registrationInfo)))
     workerRpcEnvInUse =
       RpcEnv.create(
@@ -333,6 +337,19 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     val rpcSecurityContext = new RpcSecurityContextBuilder()
       .withClientSaslContext(clientSaslContextBuilder.build()).build()
     Some(rpcSecurityContext)
+  }
+
+  /** Block takeover until the leader acknowledges this term's heartbeat.
+   * A read-only replacement might never reserve a slot on any worker. */
+  def acquireRetention(): Unit = {
+    require(retained)
+    val result = masterClient.askSync(
+      HeartbeatFromApplication(
+        appUniqueId, 0L, 0L, 0L, 0L, util.Collections.emptyMap[String, java.lang.Long](),
+        util.Collections.emptyMap[String, java.lang.Long](), util.Collections.emptyList[WorkerInfo](),
+        shouldResponse = true),
+      classOf[HeartbeatFromApplicationResponse])
+    require(result.statusCode == StatusCode.SUCCESS, "Retained heartbeat rejected")
   }
 
   def getUserIdentifier: UserIdentifier = {
@@ -535,7 +552,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
 
     case pb: PbApplicationMetaRequest =>
       logDebug(s"Received request for meta info ${pb.getAppId}.")
-      if (applicationMeta == null) {
+      if (retained || applicationMeta == null || pb.getAppId != appUniqueId) {
         context.sendFailure(
           new IllegalArgumentException("Application meta is not initialized for this app."))
       } else {

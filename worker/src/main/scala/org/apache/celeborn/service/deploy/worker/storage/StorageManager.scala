@@ -1039,6 +1039,11 @@ final private[worker] class StorageManager(conf: CelebornConf, workerSource: Abs
       subResourceConsumptions)
   }
 
+  def hasCommittedFiles(shuffleKey: String): Boolean = {
+    val files = committedFileInfos.get(shuffleKey)
+    files != null && !files.isEmpty
+  }
+
   def notifyFileInfoCommitted(
       shuffleKey: String,
       fileName: String,

@@ -170,7 +170,9 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       long applicationCount,
       Map<String, Long> shuffleFallbackCounts,
       Map<String, Long> applicationFallbackCounts) {
-    appHeartbeatTime.put(appId, time);
+    if (!org.apache.celeborn.common.protocol.RetainedApplication.renew(appHeartbeatTime, appId, time)) {
+      return;
+    }
     partitionTotalWritten.add(totalWritten);
     partitionTotalFileCount.add(fileCount);
     shuffleTotalCount.add(shuffleCount);

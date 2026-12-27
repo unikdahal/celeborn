@@ -459,11 +459,19 @@ private[celeborn] class Master(
         handleWorkerLost(null, host, rpcPort, pushPort, fetchPort, replicatePort, requestId))
   }
 
+  private def checkProducer(context: RpcCallContext, id: String): Unit = {
+    checkAuth(context, id)
+    if (RetainedApplication.reserved(id)) {
+      require(authEnabled && RetainedApplication.current(statusSystem.appHeartbeatTime, id),
+        "Unauthenticated or superseded retained producer")
+    }
+  }
+
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
     case RegisterApplicationInfo(appId, userIdentifier, extraInfo, requestId) =>
       logDebug(
         s"Received RegisterApplicationInfo request for app $appId/$userIdentifier/$extraInfo.")
-      checkAuth(context, appId)
+      checkProducer(context, appId)
       executeWithLeaderChecker(
         context,
         handleRegisterApplicationInfo(context, appId, userIdentifier, extraInfo, requestId))
@@ -479,7 +487,7 @@ private[celeborn] class Master(
           requestId,
           shouldResponse) =>
       logDebug(s"Received heartbeat from app $appId")
-      checkAuth(context, appId)
+      checkProducer(context, appId)
       executeWithLeaderChecker(
         context,
         handleHeartbeatFromApplication(
@@ -529,7 +537,7 @@ private[celeborn] class Master(
 
     case requestSlots @ RequestSlots(applicationId, _, _, _, _, _, _, _, _, _, _, _, _) =>
       logTrace(s"Received RequestSlots request $requestSlots.")
-      checkAuth(context, applicationId)
+      checkProducer(context, applicationId)
       executeWithLeaderChecker(context, handleRequestSlots(context, requestSlots))
 
     case pb: PbBatchUnregisterShuffles =>
@@ -538,6 +546,7 @@ private[celeborn] class Master(
       val requestId = pb.getRequestId
       logDebug(s"Received BatchUnregisterShuffle request $requestId, $applicationId, $shuffleIds")
       checkAuth(context, applicationId)
+      require(!RetainedApplication.reserved(applicationId), "Retained shuffles expire on the master")
       executeWithLeaderChecker(
         context,
         batchHandleUnregisterShuffles(context, applicationId, shuffleIds, requestId))
@@ -548,6 +557,7 @@ private[celeborn] class Master(
       val requestId = pb.getRequestId
       logDebug(s"Received UnregisterShuffle request $requestId, $applicationId, $shuffleId")
       checkAuth(context, applicationId)
+      require(!RetainedApplication.reserved(applicationId), "Retained shuffles expire on the master")
       executeWithLeaderChecker(
         context,
         handleUnregisterShuffle(context, applicationId, shuffleId, requestId))
@@ -556,6 +566,7 @@ private[celeborn] class Master(
       logDebug(
         s"Received ApplicationLost request $requestId, $appId from ${context.senderAddress}.")
       checkAuth(context, appId)
+      require(!RetainedApplication.reserved(appId), "Retained applications expire on the master")
       executeWithLeaderChecker(context, handleApplicationLost(context, appId, requestId))
 
     case HeartbeatFromWorker(
@@ -599,7 +610,7 @@ private[celeborn] class Master(
         handleWorkerDecommission(context, workers, requestId))
 
     case pb: PbReviseLostShuffles =>
-      checkAuth(context, pb.getAppId)
+      checkProducer(context, pb.getAppId)
       executeWithLeaderChecker(
         context,
         handleReviseLostShuffle(context, pb.getAppId, pb.getLostShufflesList, pb.getRequestId))
@@ -652,6 +663,7 @@ private[celeborn] class Master(
       // is set, so the check is a no-op for them; it only rejects an external
       // application that asks for another application's secret.
       checkAuth(context, pb.getAppId)
+      require(authEnabled || !RetainedApplication.reserved(pb.getAppId))
       executeWithLeaderChecker(context, handleRequestForApplicationMeta(context, pb))
 
     case pb: PbRemoveWorkersUnavailableInfo =>

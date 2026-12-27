@@ -253,7 +253,24 @@ public class ShuffleClientImpl extends ShuffleClient {
     logger.info("Created ShuffleClientImpl, appUniqueId: {}", appUniqueId);
   }
 
+  private String retainedPassword;
+
+  /** The Spark driver delivers only this term's credential to its trusted tasks. */
+  public void setupRetainedManagerRef(String host, int port, String password) {
+    if (!authEnabled || !org.apache.celeborn.common.protocol.RetainedApplication.reserved(appUniqueId)
+        || password == null || password.isEmpty() || lifecycleManagerRef != null) {
+      throw new IllegalStateException("Invalid retained client setup");
+    }
+    retainedPassword = password;
+    setupLifecycleManagerRef(host, port);
+  }
+
   protected List<TransportClientBootstrap> createBootstraps() {
+    if (retainedPassword != null) {
+      return Collections.singletonList(
+          new SaslClientBootstrap(
+              dataTransportConf, appUniqueId, new SaslCredentials(appUniqueId, retainedPassword)));
+    }
     if (authEnabled && null != lifecycleManagerRef) {
       PbApplicationMetaRequest pbApplicationMetaRequest =
           PbApplicationMetaRequest.newBuilder().setAppId(appUniqueId).build();
@@ -2322,6 +2339,22 @@ public class ShuffleClientImpl extends ShuffleClient {
         shuffleId,
         partitionId,
         StringUtils.isEmpty(exceptionMsg) ? StringUtils.EMPTY : exceptionMsg);
+  }
+
+  /** Reopen exactly the sealed file locations. Never ask the new manager for old map outputs. */
+  public CelebornInputStream readRetainedPartition(
+      String producer, int shuffleId, int partitionId, int attemptNumber, long taskId,
+      ArrayList<PartitionLocation> locations, int[] winners, MetricsCallback metrics)
+      throws IOException {
+    if (retainedPassword == null || !authEnabled || winners == null || locations.isEmpty()
+        || !org.apache.celeborn.common.protocol.RetainedApplication.canFetch(appUniqueId, producer)) {
+      throw new SecurityException("Invalid retained fetch");
+    }
+    return CelebornInputStream.create(
+        conf, dataClientFactory, Utils.makeShuffleKey(producer, shuffleId), locations,
+        null, winners, null, null, attemptNumber, taskId, 0, Integer.MAX_VALUE,
+        fetchExcludedWorkers, this, shuffleId, shuffleId, partitionId, null, metrics, true,
+        cryptoHandler);
   }
 
   @Override

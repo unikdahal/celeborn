@@ -30,6 +30,7 @@ import io.netty.util.{HashedWheelTimer, Timeout, TimerTask}
 import org.roaringbitmap.RoaringBitmap
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.protocol.RetainedApplication
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
@@ -101,6 +102,20 @@ private[deploy] class Controller(
       TimeUnit.MILLISECONDS)
   }
 
+  // Serialize reserve/destroy with the start of commit for this generation.
+  // Closing writers removes their push locations. The commit entry survives
+  // until master expiry and the disk index also covers graceful worker restart.
+  private val retainedLocks = Array.fill(256)(new Object)
+  private def mutate(key: String, committing: Boolean = false)(action: => Unit): Unit = {
+    if (!RetainedApplication.reserved(key)) action
+    else retainedLocks(key.hashCode & 255).synchronized {
+      require(conf.authEnabled, "Retained writes require SASL")
+      require(committing || (!shuffleCommitInfos.containsKey(key) &&
+        !storageManager.hasCommittedFiles(key)), "Retained shuffle is immutable")
+      action
+    }
+  }
+
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
     case ReserveSlots(
           applicationId,
@@ -117,25 +132,27 @@ private[deploy] class Controller(
           isSegmentGranularityVisible) =>
       checkAuth(context, applicationId)
       val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
-      workerSource.sample(WorkerSource.RESERVE_SLOTS_TIME, shuffleKey) {
-        logDebug(s"Received ReserveSlots request, $shuffleKey, " +
-          s"primary partitions: ${primaryLocations.asScala.map(_.getUniqueId).mkString(",")}; " +
-          s"replica partitions: ${replicaLocations.asScala.map(_.getUniqueId).mkString(",")}.")
-        handleReserveSlots(
-          context,
-          applicationId,
-          shuffleId,
-          primaryLocations,
-          replicaLocations,
-          splitThreshold,
-          splitMode,
-          partitionType,
-          rangeReadFilter,
-          userIdentifier,
-          pushDataTimeout,
-          partitionSplitEnabled,
-          isSegmentGranularityVisible)
-        logDebug(s"ReserveSlots for $shuffleKey finished.")
+      mutate(shuffleKey) {
+        workerSource.sample(WorkerSource.RESERVE_SLOTS_TIME, shuffleKey) {
+          logDebug(s"Received ReserveSlots request, $shuffleKey, " +
+            s"primary partitions: ${primaryLocations.asScala.map(_.getUniqueId).mkString(",")}; " +
+            s"replica partitions: ${replicaLocations.asScala.map(_.getUniqueId).mkString(",")}.")
+          handleReserveSlots(
+            context,
+            applicationId,
+            shuffleId,
+            primaryLocations,
+            replicaLocations,
+            splitThreshold,
+            splitMode,
+            partitionType,
+            rangeReadFilter,
+            userIdentifier,
+            pushDataTimeout,
+            partitionSplitEnabled,
+            isSegmentGranularityVisible)
+          logDebug(s"ReserveSlots for $shuffleKey finished.")
+        }
       }
 
     case CommitFiles(
@@ -150,22 +167,26 @@ private[deploy] class Controller(
       val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
       logDebug(s"Received CommitFiles request, $shuffleKey, primary files" +
         s" ${primaryIds.asScala.mkString(",")}; replica files ${replicaIds.asScala.mkString(",")}.")
-      val commitFilesTimeMs = Utils.timeIt({
-        handleCommitFiles(
-          context,
-          shuffleKey,
-          primaryIds,
-          replicaIds,
-          mapAttempts,
-          epoch,
-          mockFailure)
-      })
-      logDebug(s"Done processed CommitFiles request with shuffleKey $shuffleKey, in " +
-        s"$commitFilesTimeMs ms.")
+      mutate(shuffleKey, committing = true) {
+        val commitFilesTimeMs = Utils.timeIt({
+          handleCommitFiles(
+            context,
+            shuffleKey,
+            primaryIds,
+            replicaIds,
+            mapAttempts,
+            epoch,
+            mockFailure)
+        })
+        logDebug(s"Done processed CommitFiles request with shuffleKey $shuffleKey, in " +
+          s"$commitFilesTimeMs ms.")
+      }
 
     case DestroyWorkerSlots(shuffleKey, primaryLocations, replicaLocations, mockFailure) =>
       checkAuth(context, Utils.splitShuffleKey(shuffleKey)._1)
-      handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+      mutate(shuffleKey) {
+        handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+      }
   }
 
   private def handleReserveSlots(

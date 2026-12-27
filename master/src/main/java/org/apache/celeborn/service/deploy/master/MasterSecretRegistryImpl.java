@@ -23,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.common.meta.ApplicationMeta;
+import org.apache.celeborn.common.protocol.RetainedApplication;
 import org.apache.celeborn.common.network.sasl.SecretRegistry;
 import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager;
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAHelper;
@@ -44,6 +45,9 @@ public class MasterSecretRegistryImpl implements SecretRegistry {
 
   @Override
   public void register(String appId, String secret) {
+    if (RetainedApplication.reserved(appId)) {
+      throw new SecurityException("Retained applications require pre-authenticated SASL");
+    }
     LOG.info("Persisting metadata for appId: {}", appId);
     statusSystem.handleApplicationMeta(new ApplicationMeta(appId, secret));
   }
@@ -56,6 +60,9 @@ public class MasterSecretRegistryImpl implements SecretRegistry {
 
   @Override
   public String getSecretKey(String appId) {
+    if (RetainedApplication.reserved(appId)) {
+      return RetainedApplication.password(appId);
+    }
     String secret = null;
     LOG.debug("Fetching secret from metadata manager for appId: {}", appId);
     ApplicationMeta applicationMeta = statusSystem.applicationMetas.get(appId);

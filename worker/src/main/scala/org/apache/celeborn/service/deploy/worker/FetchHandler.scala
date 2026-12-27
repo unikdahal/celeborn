@@ -27,6 +27,7 @@ import com.google.common.base.Throwables
 import com.google.protobuf.GeneratedMessageV3
 import io.netty.util.concurrent.{Future, GenericFutureListener}
 
+import org.apache.celeborn.common.protocol.RetainedApplication
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.MAX_CHUNKS_BEING_TRANSFERRED
 import org.apache.celeborn.common.exception.CelebornIOException
@@ -148,7 +149,7 @@ class FetchHandler(
         val endIndices = openStreamList.getEndIndexList
         val readLocalFlags = openStreamList.getReadLocalShuffleList
         val pbOpenStreamListResponse = PbOpenStreamListResponse.newBuilder()
-        checkAuth(client, Utils.splitShuffleKey(shuffleKey)._1)
+        authorizeFetch(client, Utils.splitShuffleKey(shuffleKey)._1)
         val openStreamRequestId = Utils.makeOpenStreamRequestId(
           shuffleKey,
           client.getChannel.id().toString,
@@ -353,6 +354,14 @@ class FetchHandler(
     }
   }
 
+  private def authorizeFetch(client: TransportClient, producer: String): Unit = {
+    if (RetainedApplication.reserved(producer)) {
+      if (!conf.authEnabled || !RetainedApplication.canFetch(client.getClientId, producer)) {
+        throw new SecurityException("Unauthorized retained shuffle read")
+      }
+    } else checkAuth(client, producer)
+  }
+
   private def handleOpenStreamInternal(
       client: TransportClient,
       shuffleKey: String,
@@ -364,7 +373,7 @@ class FetchHandler(
       isLegacy: Boolean,
       readLocalShuffle: Boolean = false,
       callback: RpcResponseCallback): Unit = {
-    checkAuth(client, Utils.splitShuffleKey(shuffleKey)._1)
+    authorizeFetch(client, Utils.splitShuffleKey(shuffleKey)._1)
     workerSource.recordAppActiveConnection(client, shuffleKey)
     val requestId = Utils.makeOpenStreamRequestId(
       shuffleKey,
