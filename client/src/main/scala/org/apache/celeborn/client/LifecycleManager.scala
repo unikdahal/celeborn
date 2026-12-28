@@ -343,13 +343,12 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
    * A read-only replacement might never reserve a slot on any worker. */
   def acquireRetention(): Unit = {
     require(retained)
-    val result = masterClient.askSync(
-      HeartbeatFromApplication(
-        appUniqueId, 0L, 0L, 0L, 0L, util.Collections.emptyMap[String, java.lang.Long](),
-        util.Collections.emptyMap[String, java.lang.Long](), util.Collections.emptyList[WorkerInfo](),
-        shouldResponse = true),
-      classOf[HeartbeatFromApplicationResponse])
-    require(result.statusCode == StatusCode.SUCCESS, "Retained heartbeat rejected")
+    heartbeater.awaitInitialHeartbeat()
+  }
+
+  def newRetainedDriverClient(): ShuffleClientImpl = {
+    require(retained)
+    new ShuffleClientImpl(appUniqueId, conf, userIdentifier, self, retainedSecret.get)
   }
 
   def getUserIdentifier: UserIdentifier = {

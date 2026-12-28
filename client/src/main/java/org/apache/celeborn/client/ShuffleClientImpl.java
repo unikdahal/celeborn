@@ -199,6 +199,17 @@ public class ShuffleClientImpl extends ShuffleClient {
   private final TransportMessagesHelper messagesHelper = new TransportMessagesHelper();
 
   public ShuffleClientImpl(String appUniqueId, CelebornConf conf, UserIdentifier userIdentifier) {
+    this(appUniqueId, conf, userIdentifier, null, null);
+  }
+
+  // The driver already owns a live RPC endpoint. Local dispatch preserves
+  // the manager's mailbox and avoids a fourth Netty server per operation.
+  ShuffleClientImpl(
+      String appUniqueId,
+      CelebornConf conf,
+      UserIdentifier userIdentifier,
+      RpcEndpointRef localManager,
+      String password) {
     super();
     this.appUniqueId = appUniqueId;
     this.conf = conf;
@@ -223,9 +234,16 @@ public class ShuffleClientImpl extends ShuffleClient {
     authEnabled = conf.authEnabledOnClient();
     dataPushFailureTrackingEnabled = conf.clientAdaptiveOptimizeSkewedPartitionReadEnabled();
 
-    // init rpc env
+    if (localManager != null) {
+      if (!authEnabled || !org.apache.celeborn.common.protocol.RetainedApplication.reserved(appUniqueId)
+          || password == null || password.isEmpty()) {
+        throw new IllegalArgumentException("Expected authenticated retained endpoint");
+      }
+      retainedPassword = password;
+      lifecycleManagerRef = localManager;
+    }
     rpcEnv =
-        RpcEnv.create(
+        localManager != null ? null : RpcEnv.create(
             RpcNameConstants.SHUFFLE_CLIENT_SYS,
             TransportModuleConstants.RPC_APP_CLIENT_MODULE,
             Utils.localHostName(conf),
@@ -293,6 +311,10 @@ public class ShuffleClientImpl extends ShuffleClient {
 
   private void initDataClientFactoryIfNeeded() {
     if (dataClientFactory != null) {
+      return;
+    }
+    if (authEnabled && lifecycleManagerRef == null) {
+      // No authenticated data connection is possible before manager setup.
       return;
     }
     this.transportContext =

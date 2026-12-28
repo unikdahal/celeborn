@@ -18,7 +18,7 @@
 package org.apache.celeborn.client
 
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ScheduledFuture, TimeUnit}
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
@@ -43,6 +43,15 @@ class ApplicationHeartbeater(
     workerStatusTracker: WorkerStatusTracker,
     registeredShuffles: ConcurrentHashMap.KeySetView[Int, java.lang.Boolean],
     cancelAllActiveStages: String => Unit) extends Logging {
+
+  // The scheduled task runs immediately. Join that same RPC at takeover
+  // instead of racing it with a second registration and metadata update.
+  private val initialAck = new CompletableFuture[Boolean]()
+
+  private[client] def awaitInitialHeartbeat(): Unit = {
+    val timeout = conf.masterClientRpcAskTimeout.duration
+    require(initialAck.get(timeout.toMillis, TimeUnit.MILLISECONDS), "Retained heartbeat rejected")
+  }
 
   private var stopped = false
   private val reviseLostShuffles = conf.reviseLostShufflesEnabled
@@ -87,6 +96,7 @@ class ApplicationHeartbeater(
                 ZERO_UUID,
                 true)
             val response = requestHeartbeat(appHeartbeat)
+            initialAck.complete(response.statusCode == StatusCode.SUCCESS)
             if (response.statusCode == StatusCode.SUCCESS) {
               logDebug("Successfully send app heartbeat.")
               workerStatusTracker.handleHeartbeatResponse(response)
@@ -118,10 +128,12 @@ class ApplicationHeartbeater(
             }
           } catch {
             case it: InterruptedException =>
+              initialAck.completeExceptionally(it)
               logWarning("Interrupted while sending app heartbeat.")
               Thread.currentThread().interrupt()
               throw it
             case t: Throwable =>
+              initialAck.completeExceptionally(t)
               logError("Error while send heartbeat", t)
           }
         }
