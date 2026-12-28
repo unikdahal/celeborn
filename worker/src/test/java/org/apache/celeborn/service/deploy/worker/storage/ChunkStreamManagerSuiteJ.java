@@ -28,6 +28,24 @@ import org.apache.celeborn.common.network.buffer.FileChunkBuffers;
 
 public class ChunkStreamManagerSuiteJ {
   @Test
+  public void testRetainedReaderOwnsChunksAndCloseAcrossConnections() {
+    ChunkStreamManager manager = new ChunkStreamManager();
+    String run = "rha1_ha12345678901234567890123456789012_";
+    String reader = run + "2";
+    long id = manager.nextStreamId();
+    manager.registerStream(id, run + "1-4", null, "file", null, reader);
+    Assert.assertFalse(manager.getStreamState(id).permits(null));
+    Assert.assertFalse(manager.getStreamState(id).permits(run + "1"));
+    Assert.assertFalse(manager.getStreamState(id).permits("unrelated"));
+    Assert.assertNull(manager.removeStreamState(id, run + "1"));
+    Assert.assertNull(manager.removeStreamState(id));
+    Assert.assertTrue(manager.getStreamState(id).permits(new String(reader)));
+    Assert.assertNotNull(manager.removeStreamState(id, reader));
+    Assert.assertEquals(0, manager.numShuffleSteams());
+    Assert.assertNull(manager.removeStreamState(id, reader));
+  }
+
+  @Test
   public void testStreamRegisterAndCleanup() {
     ChunkStreamManager manager = new ChunkStreamManager();
 

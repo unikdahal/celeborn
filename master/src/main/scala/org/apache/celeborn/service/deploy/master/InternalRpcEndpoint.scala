@@ -19,6 +19,7 @@ package org.apache.celeborn.service.deploy.master
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
+import org.apache.celeborn.common.protocol.{PbApplicationMetaRequest, RetainedApplication}
 import org.apache.celeborn.common.rpc._
 
 /**
@@ -49,6 +50,10 @@ private[celeborn] class InternalRpcEndpoint(
   }
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
-    master.receiveAndReply(context)
+    case pb: PbApplicationMetaRequest if RetainedApplication.reserved(pb.getAppId) =>
+      require(conf.authEnabled && conf.internalPortEnabled)
+      master.executeWithLeaderChecker(context, master.handleRequestForApplicationMeta(context, pb))
+    case request if master.receiveAndReply(context).isDefinedAt(request) =>
+      master.receiveAndReply(context)(request)
   }
 }

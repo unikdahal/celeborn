@@ -22,9 +22,10 @@ jobs:
           cache: maven
       - name: Verify retained identities, leases, RPCs and endpoint lookup
         run: |
-          mvn -B -ntp -C -pl client -am -Pspark-3.5 -Dscalastyle.skip=true -Dspotless.check.skip=true \
+          mvn -B -ntp -C -pl client,worker -am -Pspark-3.5 -Dscalastyle.skip=true -Dspotless.check.skip=true \
             -DwildcardSuites=org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
-            -Dtest=RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+            -Dtest=ChunkStreamManagerSuiteJ,RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+          grep -q 'testRetainedReaderOwnsChunks' worker/target/surefire-reports/TEST-*ChunkStreamManagerSuiteJ.xml
           grep RetainedApplicationSuite common/target/surefire-reports/TestSuite.txt
           grep NettyRpcEnvSuite common/target/surefire-reports/TestSuite.txt
           grep RpcCompletionSuite client/target/surefire-reports/TestSuite.txt

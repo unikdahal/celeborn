@@ -462,7 +462,13 @@ private[celeborn] class Master(
   private def checkProducer(context: RpcCallContext, id: String): Unit = {
     checkAuth(context, id)
     if (RetainedApplication.reserved(id)) {
-      require(authEnabled && RetainedApplication.current(statusSystem.appHeartbeatTime, id),
+      val principal = context match {
+        case remote: org.apache.celeborn.common.rpc.netty.RemoteNettyRpcCallContext =>
+          remote.transportClient.getClientId
+        case _ => null
+      }
+      require(authEnabled && id == principal &&
+        RetainedApplication.current(statusSystem.appHeartbeatTime, id),
         "Unauthenticated or superseded retained producer")
     }
   }
@@ -663,7 +669,8 @@ private[celeborn] class Master(
       // is set, so the check is a no-op for them; it only rejects an external
       // application that asks for another application's secret.
       checkAuth(context, pb.getAppId)
-      require(authEnabled || !RetainedApplication.reserved(pb.getAppId))
+      require(!RetainedApplication.reserved(pb.getAppId),
+        "Retained credentials are served only to the internal worker endpoint")
       executeWithLeaderChecker(context, handleRequestForApplicationMeta(context, pb))
 
     case pb: PbRemoveWorkersUnavailableInfo =>
@@ -1321,7 +1328,7 @@ private[celeborn] class Master(
     }
   }
 
-  private def handleRequestForApplicationMeta(
+  private[master] def handleRequestForApplicationMeta(
       context: RpcCallContext,
       pb: PbApplicationMetaRequest): Unit = {
     val appId = pb.getAppId

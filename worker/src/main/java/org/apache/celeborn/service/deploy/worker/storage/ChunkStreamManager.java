@@ -50,15 +50,24 @@ public class ChunkStreamManager {
     public final String shuffleKey;
     public final String fileName;
     public final TimeWindow fetchTimeMetric;
+    private final String reader;
     // Used to keep track of the number of chunks being transferred and not finished yet.
     volatile long chunksBeingTransferred = 0L;
 
     StreamState(
-        String shuffleKey, ChunkBuffers buffers, String fileName, TimeWindow fetchTimeMetric) {
+        String shuffleKey, ChunkBuffers buffers, String fileName, TimeWindow fetchTimeMetric,
+        String reader) {
+      this.reader = reader;
       this.buffers = buffers;
       this.shuffleKey = shuffleKey;
       this.fileName = fileName;
       this.fetchTimeMetric = fetchTimeMetric;
+    }
+
+    // A reconnect may switch channels, but must present the same SASL identity.
+    // A producer cannot close a newer term's stream of its old files.
+    public boolean permits(String principal) {
+      return reader == null || reader.equals(principal);
     }
   }
 
@@ -155,7 +164,17 @@ public class ChunkStreamManager {
       ChunkBuffers buffers,
       String fileName,
       TimeWindow fetchTimeMetric) {
-    StreamState streamState = new StreamState(shuffleKey, buffers, fileName, fetchTimeMetric);
+    return registerStream(streamId, shuffleKey, buffers, fileName, fetchTimeMetric, null);
+  }
+
+  public long registerStream(
+      long streamId,
+      String shuffleKey,
+      ChunkBuffers buffers,
+      String fileName,
+      TimeWindow fetchTimeMetric,
+      String reader) {
+    StreamState streamState = new StreamState(shuffleKey, buffers, fileName, fetchTimeMetric, reader);
     streams.put(streamId, streamState);
     shuffleStreamIds.compute(
         shuffleKey,
@@ -197,7 +216,22 @@ public class ChunkStreamManager {
   }
 
   public StreamState removeStreamState(long streamId) {
-    return streams.remove(streamId);
+    return removeStreamState(streamId, null);
+  }
+
+  public StreamState removeStreamState(long streamId, String principal) {
+    StreamState state = streams.get(streamId);
+    if (state == null || !state.permits(principal) || !streams.remove(streamId, state)) {
+      return null;
+    }
+    // A retained run can live for hours. Remove closed stream IDs immediately.
+    shuffleStreamIds.computeIfPresent(
+        state.shuffleKey,
+        (key, ids) -> {
+          ids.remove(streamId);
+          return ids.isEmpty() ? null : ids;
+        });
+    return state;
   }
 
   public int getStreamsCount() {

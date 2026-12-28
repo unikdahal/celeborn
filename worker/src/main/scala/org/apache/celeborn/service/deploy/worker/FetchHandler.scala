@@ -27,7 +27,6 @@ import com.google.common.base.Throwables
 import com.google.protobuf.GeneratedMessageV3
 import io.netty.util.concurrent.{Future, GenericFutureListener}
 
-import org.apache.celeborn.common.protocol.RetainedApplication
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.MAX_CHUNKS_BEING_TRANSFERRED
 import org.apache.celeborn.common.exception.CelebornIOException
@@ -38,7 +37,7 @@ import org.apache.celeborn.common.network.client.{RpcResponseCallback, Transport
 import org.apache.celeborn.common.network.protocol._
 import org.apache.celeborn.common.network.server.BaseMessageHandler
 import org.apache.celeborn.common.network.util.{NettyUtils, TransportConf}
-import org.apache.celeborn.common.protocol.{MessageType, PbBufferStreamEnd, PbChunkFetchRequest, PbNotifyRequiredSegment, PbOpenStream, PbOpenStreamList, PbOpenStreamListResponse, PbReadAddCredit, PbStreamHandler, PbStreamHandlerOpt, StreamType}
+import org.apache.celeborn.common.protocol.{MessageType, PbBufferStreamEnd, PbChunkFetchRequest, PbNotifyRequiredSegment, PbOpenStream, PbOpenStreamList, PbOpenStreamListResponse, PbReadAddCredit, PbStreamHandler, PbStreamHandlerOpt, RetainedApplication, StreamType}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.util.{ExceptionUtils, Utils}
 import org.apache.celeborn.service.deploy.worker.storage.{ChunkStreamManager, CreditStreamManager, PartitionFilesSorter, StorageManager}
@@ -278,12 +277,10 @@ class FetchHandler(
           endIndex)
       }
       val meta = fileInfo.getReduceFileMeta
+      val reader = if (RetainedApplication.reserved(shuffleKey)) client.getClientId else null
       val streamHandler =
         if (readLocalShuffle && !fileInfo.isInstanceOf[MemoryFileInfo]) {
-          chunkStreamManager.registerStream(
-            streamId,
-            shuffleKey,
-            fileName)
+          chunkStreamManager.registerStream(streamId, shuffleKey, null, fileName, null, reader)
           makeStreamHandler(
             streamId,
             meta.getNumChunks,
@@ -291,22 +288,13 @@ class FetchHandler(
             fileInfo.asInstanceOf[DiskFileInfo].getFilePath)
         } else fileInfo match {
           case info: DiskFileInfo if info.isHdfs =>
-            chunkStreamManager.registerStream(
-              streamId,
-              shuffleKey,
-              fileName)
+            chunkStreamManager.registerStream(streamId, shuffleKey, null, fileName, null, reader)
             makeStreamHandler(streamId, numChunks = 0)
           case info: DiskFileInfo if info.isS3 =>
-            chunkStreamManager.registerStream(
-              streamId,
-              shuffleKey,
-              fileName)
+            chunkStreamManager.registerStream(streamId, shuffleKey, null, fileName, null, reader)
             makeStreamHandler(streamId, numChunks = 0)
           case info: DiskFileInfo if info.isOSS =>
-            chunkStreamManager.registerStream(
-              streamId,
-              shuffleKey,
-              fileName)
+            chunkStreamManager.registerStream(streamId, shuffleKey, null, fileName, null, reader)
             makeStreamHandler(streamId, numChunks = 0)
           case _ =>
             val managedBuffer = fileInfo match {
@@ -327,7 +315,8 @@ class FetchHandler(
               shuffleKey,
               managedBuffer,
               fileName,
-              fetchTimeMetric)
+              fetchTimeMetric,
+              reader)
             if (meta.getNumChunks == 0)
               logDebug(s"StreamId $streamId, fileName $fileName, mapRange " +
                 s"[$startIndex-$endIndex] is empty. Received from client channel " +
@@ -498,7 +487,7 @@ class FetchHandler(
       streamType: StreamType): Unit = {
     streamType match {
       case StreamType.ChunkStream =>
-        val streamState = chunkStreamManager.removeStreamState(streamId)
+        val streamState = chunkStreamManager.removeStreamState(streamId, client.getClientId)
         if (streamState != null) {
           val (shuffleKey, fileName) = (streamState.shuffleKey, streamState.fileName)
           workerSource.recordAppActiveConnection(client, shuffleKey)
@@ -566,6 +555,11 @@ class FetchHandler(
       s" to fetch block $streamChunkSlice")
 
     val streamState = chunkStreamManager.getStreamState(streamChunkSlice.streamId)
+    if (streamState == null || !streamState.permits(client.getClientId) ||
+        streamState.buffers == null) {
+      client.getChannel.writeAndFlush(new ChunkFetchFailure(streamChunkSlice, "Stream unavailable"))
+      return
+    }
     val storageMetrics = streamState.buffers match {
       case _: FileChunkBuffers => (
           WorkerSource.FETCH_LOCAL_CHUNK_TIME,
@@ -576,15 +570,6 @@ class FetchHandler(
           WorkerSource.FETCH_MEMORY_CHUNK_SUCCESS_COUNT,
           WorkerSource.FETCH_MEMORY_CHUNK_FAIL_COUNT)
     }
-    if (streamState == null) {
-      val message = s"Stream ${streamChunkSlice.streamId} is not registered with worker. " +
-        "This can happen if the worker was restart recently."
-      logError(message)
-      workerSource.incCounter(storageMetrics._3)
-      client.getChannel.writeAndFlush(new ChunkFetchFailure(streamChunkSlice, message))
-      return
-    }
-
     maxChunkBeingTransferred.foreach { threshold =>
       val chunksBeingTransferred = chunkStreamManager.chunksBeingTransferred // take high cpu usage
       if (chunksBeingTransferred > threshold) {
