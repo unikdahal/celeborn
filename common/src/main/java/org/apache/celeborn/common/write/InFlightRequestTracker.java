@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Collectors;
@@ -53,7 +54,10 @@ public class InFlightRequestTracker {
   private final boolean maxInFlightBytesSizeEnabled;
   private Long maxInFlightBytesSizeTotal = null;
   private Long maxInFlightBytesSizePerWorker = null;
-  private final LongAdder totalInflightReqs = new LongAdder();
+  // A retry adds its replacement before retiring the failed request. A zero
+  // observed here must be a real drain, even with concurrent callbacks.
+  private final AtomicInteger totalInflightReqs = new AtomicInteger();
+  private final Object drained = new Object();
   private LongAdder totalInflightBytes = null;
 
   private volatile boolean cleaned = false;
@@ -79,7 +83,7 @@ public class InFlightRequestTracker {
         inflightBatchesPerAddress.computeIfAbsent(
             hostAndPushPort, id -> ConcurrentHashMap.newKeySet());
     batchIdSetPerPair.add(batchId);
-    totalInflightReqs.increment();
+    totalInflightReqs.incrementAndGet();
     if (maxInFlightBytesSizeEnabled) {
       LongAdder bytesSizePerPair =
           inflightBytesSizePerAddress.computeIfAbsent(hostAndPushPort, id -> new LongAdder());
@@ -96,7 +100,6 @@ public class InFlightRequestTracker {
     } else {
       logger.info("Batches of {} in flight is null.", hostAndPushPort);
     }
-    totalInflightReqs.decrement();
     if (maxInFlightBytesSizeEnabled) {
       int inflightBatchBytesSize =
           -Optional.ofNullable(inflightBatchBytesSizes.remove(batchId)).orElse(0);
@@ -105,6 +108,15 @@ public class InFlightRequestTracker {
         inflightBytesSize.add(inflightBatchBytesSize);
       }
       totalInflightBytes.add(inflightBatchBytesSize);
+    }
+    if (totalInflightReqs.decrementAndGet() == 0) {
+      signalDrained();
+    }
+  }
+
+  private void signalDrained() {
+    synchronized (drained) {
+      drained.notifyAll();
     }
   }
 
@@ -144,7 +156,7 @@ public class InFlightRequestTracker {
           // MapEnd cleans up push state, which does not exceed the max requests in flight limit.
           return false;
         } else {
-          if ((totalInflightReqs.sum() <= maxInFlightReqsTotal
+          if ((totalInflightReqs.get() <= maxInFlightReqsTotal
                   && batchIdSet.size() <= currentMaxReqsInFlight)
               || (maxInFlightBytesSizeEnabled
                   && totalInflightBytes.sum() <= maxInFlightBytesSizeTotal
@@ -163,7 +175,7 @@ public class InFlightRequestTracker {
     }
 
     if (times <= 0) {
-      if (totalInflightReqs.sum() > maxInFlightReqsTotal
+      if (totalInflightReqs.get() > maxInFlightReqsTotal
           || batchIdSet.size() > currentMaxReqsInFlight) {
         logger.warn(
             "After waiting for {} ms, "
@@ -171,7 +183,7 @@ public class InFlightRequestTracker {
                 + "{} batches for hostAndPushPort {}, "
                 + "which exceeds the current limit {}.",
             waitInflightTimeoutMs,
-            totalInflightReqs.sum(),
+            totalInflightReqs.get(),
             maxInFlightReqsTotal,
             batchIdSet.size(),
             hostAndPushPort,
@@ -205,35 +217,39 @@ public class InFlightRequestTracker {
     if (pushState.exception.get() != null) {
       throw pushState.exception.get();
     }
-    long times = waitInflightTimeoutMs / delta;
-
+    long start = System.nanoTime();
+    long timeout = TimeUnit.MILLISECONDS.toNanos(waitInflightTimeoutMs);
+    long interval = TimeUnit.MILLISECONDS.toNanos(Math.max(1L, delta));
+    boolean timedOut = false;
     try {
-      while (times > 0) {
-        if (cleaned) {
-          // MapEnd cleans up push state, which does not exceed the zero requests in flight limit.
-          return false;
-        } else {
-          if (totalInflightReqs.sum() == 0) {
+      synchronized (drained) {
+        while (!cleaned && totalInflightReqs.get() != 0) {
+          IOException failure = pushState.exception.get();
+          if (failure != null) {
+            throw failure;
+          }
+          long remaining = timeout - (System.nanoTime() - start);
+          if (remaining <= 0) {
+            timedOut = true;
             break;
           }
-          if (pushState.exception.get() != null) {
-            throw pushState.exception.get();
-          }
-          Thread.sleep(delta);
-          times--;
+          // Most waits end in removeBatch. Retain a bounded poll for failure
+          // paths which only set the exception without removing the batch.
+          TimeUnit.NANOSECONDS.timedWait(drained, Math.min(remaining, interval));
         }
       }
     } catch (InterruptedException e) {
-      pushState.exception.set(new CelebornIOException(e));
+      Thread.currentThread().interrupt();
+      pushState.exception.compareAndSet(null, new CelebornIOException(e));
     }
 
-    if (times <= 0) {
+    if (timedOut) {
       logger.error(
           "After waiting for {} ms, "
               + "there are still {} requests in flight: {}, "
               + "which exceeds the current limit 0.",
           waitInflightTimeoutMs,
-          totalInflightReqs.sum(),
+          totalInflightReqs.get(),
           inflightBatchesPerAddress.entrySet().stream()
               .filter(c -> !c.getValue().isEmpty())
               .map(c -> c.getValue().size() + " batches for hostAndPushPort " + c.getKey())
@@ -244,7 +260,7 @@ public class InFlightRequestTracker {
       throw pushState.exception.get();
     }
 
-    return times <= 0;
+    return timedOut;
   }
 
   public int remainingAllowPushes(String hostAndPushPort) {
@@ -259,9 +275,10 @@ public class InFlightRequestTracker {
   public void cleanup() {
     logger.info(
         "Cleanup {} requests and {} batches in flight.",
-        totalInflightReqs.sum(),
+        totalInflightReqs.get(),
         inflightBatchesPerAddress.values().stream().mapToInt(Set::size).sum());
     cleaned = true;
+    signalDrained();
     inflightBatchesPerAddress.clear();
     pushStrategy.clear();
     if (maxInFlightBytesSizeEnabled) {
