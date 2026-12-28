@@ -128,6 +128,8 @@ message AppHeartbeatRequest {
 
 message AppLostRequest {
   string appId = 1;
+  // Observed retained lease at scan time. Zero preserves legacy AppLost records.
+  int64 expectedHeartbeat = 2;
 }
 
 message WorkerExcludeRequest {

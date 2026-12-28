@@ -193,12 +193,21 @@ public class HAMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleAppLost(String appId, String requestId) {
+    handleAppLost(appId, requestId, 0L);
+  }
+
+  @Override
+  public void handleAppLost(String appId, String requestId, long expectedHeartbeat) {
     try {
       ratisServer.submitRequest(
           ResourceRequest.newBuilder()
               .setCmdType(Type.AppLost)
               .setRequestId(requestId)
-              .setAppLostRequest(ResourceProtos.AppLostRequest.newBuilder().setAppId(appId).build())
+              .setAppLostRequest(
+                  ResourceProtos.AppLostRequest.newBuilder()
+                      .setAppId(appId)
+                      .setExpectedHeartbeat(expectedHeartbeat)
+                      .build())
               .build());
     } catch (CelebornRuntimeException e) {
       LOG.error("Handle app lost for {} failed!", appId, e);

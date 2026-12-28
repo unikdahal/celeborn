@@ -187,7 +187,7 @@ public class MetaHandler {
         case AppLost:
           appId = request.getAppLostRequest().getAppId();
           LOG.debug("Handle app lost for {}", appId);
-          metaSystem.updateAppLostMeta(appId);
+          metaSystem.updateAppLostMeta(appId, request.getAppLostRequest().getExpectedHeartbeat());
           break;
 
         case WorkerExclude:

@@ -641,6 +641,32 @@ public class DefaultMetaSystemSuiteJ {
   }
 
   @Test
+  public void testRetainedExpiryComparesObservedHeartbeat() {
+    String run = "rha1_ha0123456789abcdef0123456789abcdef_";
+    String producer = run + "1";
+    statusSystem.handleAppHeartbeat(
+        producer, 0, 0, 0, 0, new HashMap<>(), new HashMap<>(), 100L, getNewReqeustId());
+    statusSystem.updateRequestSlotsMeta(producer + "-1", "host", Collections.emptyMap());
+    assertEquals(Long.valueOf(100L), statusSystem.appHeartbeatTime.get(producer));
+    assertTrue(statusSystem.registeredAppAndShuffles.get(producer).contains(1));
+
+    // A timeout scanner saw 100. Its queued removal reaches the state machine
+    // after the replacement has already renewed the original producer.
+    statusSystem.handleAppHeartbeat(
+        run + "2", 0, 0, 0, 0, new HashMap<>(), new HashMap<>(), 200L, getNewReqeustId());
+    statusSystem.handleAppLost(producer, getNewReqeustId(), 100L);
+    statusSystem.updateRequestSlotsMeta(producer + "-2", "host", Collections.emptyMap());
+    assertEquals(Long.valueOf(200L), statusSystem.appHeartbeatTime.get(producer));
+    assertEquals(Collections.singleton(1), statusSystem.registeredAppAndShuffles.get(producer));
+
+    statusSystem.handleAppLost(producer, getNewReqeustId(), 200L);
+    statusSystem.updateRequestSlotsMeta(producer + "-3", "host", Collections.emptyMap());
+    Assert.assertFalse(statusSystem.registeredAppAndShuffles.containsKey(producer));
+    Assert.assertFalse(statusSystem.appHeartbeatTime.containsKey(producer));
+    assertEquals(Long.valueOf(200L), statusSystem.appHeartbeatTime.get(run + "2"));
+  }
+
+  @Test
   public void testHandleAppHeartbeat() {
     Long dummy = 1235L;
     statusSystem.handleAppHeartbeat(

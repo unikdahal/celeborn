@@ -110,6 +110,11 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
   }
 
   @Override
+  public void handleAppLost(String appId, String requestId, long expectedHeartbeat) {
+    updateAppLostMeta(appId, expectedHeartbeat);
+  }
+
+  @Override
   public void handleWorkerExclude(
       List<WorkerInfo> workersToAdd, List<WorkerInfo> workersToRemove, String requestId) {
     updateManuallyExcludedWorkersMeta(workersToAdd, workersToRemove);

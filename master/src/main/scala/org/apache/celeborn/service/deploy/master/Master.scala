@@ -731,7 +731,8 @@ private[celeborn] class Master(
       if (heartbeatTime < currentTime - appHeartbeatTimeoutMs) {
         logWarning(s"Application $appId timeout, trigger applicationLost event.")
         val requestId = MasterClient.genRequestId()
-        handleApplicationLost(null, appId, requestId)
+        val observed = if (RetainedApplication.reserved(appId)) heartbeatTime.longValue() else 0L
+        handleApplicationLost(null, appId, requestId, observed)
       }
     }
   }
@@ -1168,11 +1169,25 @@ private[celeborn] class Master(
     context.reply(OneWayMessageResponse)
   }
 
-  def handleApplicationLost(context: RpcCallContext, appId: String, requestId: String): Unit = {
+  def handleApplicationLost(context: RpcCallContext, appId: String, requestId: String): Unit =
+    handleApplicationLost(context, appId, requestId, 0L)
+
+  private def handleApplicationLost(
+      context: RpcCallContext,
+      appId: String,
+      requestId: String,
+      observed: Long): Unit = {
     nonEagerHandler.submit(new Runnable {
       override def run(): Unit = {
+        // Timeout work waits in a queue and may also wait for Raft. Compare at
+        // state-machine apply time before doing any local or filesystem cleanup.
+        if (observed > 0L) {
+          statusSystem.handleAppLost(appId, requestId, observed)
+          if (statusSystem.appHeartbeatTime.containsKey(appId)) return
+        } else {
+          statusSystem.handleAppLost(appId, requestId)
+        }
         workersAssignedToApp.remove(appId)
-        statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
         if (remoteStorageDirs.isDefined) {

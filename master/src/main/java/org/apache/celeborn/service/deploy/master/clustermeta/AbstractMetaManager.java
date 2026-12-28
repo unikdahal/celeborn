@@ -50,6 +50,7 @@ import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.protocol.PbSnapshotMetaInfo;
 import org.apache.celeborn.common.protocol.PbWorkerStatus;
+import org.apache.celeborn.common.protocol.RetainedApplication;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.util.JavaUtils;
@@ -115,11 +116,29 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
   public void updateRequestSlotsMeta(
       String shuffleKey, String hostName, Map<String, Map<String, Integer>> workerWithAllocations) {
     Tuple2<String, Object> appIdShuffleId = Utils.splitShuffleKey(shuffleKey);
+    String appId = appIdShuffleId._1;
+    if (RetainedApplication.reserved(appId)) {
+      // The authenticated initial heartbeat precedes allocation. Local wall
+      // clocks must never alter a replicated retained lease on slot assignment.
+      appHeartbeatTime.computeIfPresent(
+          appId,
+          (id, heartbeat) -> {
+            if (RetainedApplication.current(appHeartbeatTime, id)) {
+              registeredAppAndShuffles
+                  .computeIfAbsent(id, v -> new HashSet<>())
+                  .add((Integer) appIdShuffleId._2);
+              if (hostName != null) {
+                hostnameSet.add(hostName);
+              }
+            }
+            return heartbeat;
+          });
+      return;
+    }
     registeredAppAndShuffles
         .computeIfAbsent(appIdShuffleId._1(), v -> new HashSet<>())
         .add((Integer) appIdShuffleId._2);
 
-    String appId = appIdShuffleId._1;
     appHeartbeatTime.compute(
         appId,
         (applicationId, oldTimestamp) -> {
@@ -170,7 +189,7 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
       long applicationCount,
       Map<String, Long> shuffleFallbackCounts,
       Map<String, Long> applicationFallbackCounts) {
-    if (!org.apache.celeborn.common.protocol.RetainedApplication.renew(appHeartbeatTime, appId, time)) {
+    if (!RetainedApplication.renew(appHeartbeatTime, appId, time)) {
       return;
     }
     partitionTotalWritten.add(totalWritten);
@@ -179,6 +198,27 @@ public abstract class AbstractMetaManager implements IMetadataHandler {
     applicationTotalCount.add(applicationCount);
     addFallbackCounts(this.shuffleFallbackCounts, shuffleFallbackCounts);
     addFallbackCounts(this.applicationFallbackCounts, applicationFallbackCounts);
+  }
+
+  public abstract void handleAppLost(String appId, String requestId, long expectedHeartbeat);
+
+  public void updateAppLostMeta(String appId, long expectedHeartbeat) {
+    if (expectedHeartbeat == 0) {
+      updateAppLostMeta(appId);
+      return;
+    }
+    // Serialize with predecessor renewal and slot registration on this key.
+    appHeartbeatTime.computeIfPresent(
+        appId,
+        (id, heartbeat) -> {
+          if (heartbeat.longValue() != expectedHeartbeat) {
+            return heartbeat;
+          }
+          registeredAppAndShuffles.remove(id);
+          applicationMetas.remove(id);
+          applicationInfos.remove(id);
+          return null;
+        });
   }
 
   public void updateAppLostMeta(String appId) {
