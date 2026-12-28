@@ -48,6 +48,7 @@ import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{ApplicationMeta, ShufflePartitionLocationInfo, WorkerInfo}
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.protocol.{SerdeVersion, TransportMessagesHelper}
+import org.apache.celeborn.common.network.sasl.SecretRegistryImpl
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.RpcNameConstants.WORKER_EP
@@ -190,7 +191,14 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     conf.shuffleManagerPort,
     conf,
     Role.CLIENT,
-    None)
+    retainedSecret.map { secret =>
+      // This endpoint accepts executor control messages only for its own term.
+      val registry = new SecretRegistryImpl()
+      registry.register(appUniqueId, secret)
+      new RpcSecurityContextBuilder()
+        .withServerSaslContext(new ServerSaslContextBuilder().withSecretRegistry(registry).build())
+        .build()
+    })
   rpcEnv.setupEndpoint(RpcNameConstants.LIFECYCLE_MANAGER_EP, this)
 
   logInfo(s"Starting LifecycleManager on ${rpcEnv.address}")
@@ -214,7 +222,12 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
           appSecret,
           addClientRegistrationBootstrap = !retained,
           Some(registrationInfo)))
-    workerRpcEnvInUse =
+    // Retained master and worker RPCs have identical SASL and transport
+    // settings. They can share a client pool, with one channel per address.
+    // Ordinary clients require a separate registration bootstrap on the master.
+    workerRpcEnvInUse = if (retained) {
+      masterRpcEnvInUse
+    } else {
       RpcEnv.create(
         RpcNameConstants.LIFECYCLE_MANAGER_WORKER_SYS,
         TransportModuleConstants.RPC_SERVICE_MODULE,
@@ -223,6 +236,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         conf,
         Role.CLIENT,
         createRpcSecurityContext(appSecret))
+    }
   }
 
   private val masterClient = new MasterClient(masterRpcEnvInUse, conf, false)
@@ -311,7 +325,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         masterRpcEnvInUse.shutdown()
         masterRpcEnvInUse.awaitTermination()
       }
-      if (workerRpcEnvInUse != null) {
+      if (workerRpcEnvInUse != null && (workerRpcEnvInUse ne masterRpcEnvInUse)) {
         workerRpcEnvInUse.shutdown()
         workerRpcEnvInUse.awaitTermination()
       }

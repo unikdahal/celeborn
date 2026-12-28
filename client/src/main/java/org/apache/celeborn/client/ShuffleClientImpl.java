@@ -66,9 +66,12 @@ import org.apache.celeborn.common.network.util.TransportConf;
 import org.apache.celeborn.common.protocol.*;
 import org.apache.celeborn.common.protocol.message.ControlMessages.*;
 import org.apache.celeborn.common.protocol.message.StatusCode;
+import org.apache.celeborn.common.rpc.ClientSaslContextBuilder;
 import org.apache.celeborn.common.rpc.RpcAddress;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcEnv;
+import org.apache.celeborn.common.rpc.RpcSecurityContext;
+import org.apache.celeborn.common.rpc.RpcSecurityContextBuilder;
 import org.apache.celeborn.common.unsafe.Platform;
 import org.apache.celeborn.common.util.*;
 import org.apache.celeborn.common.write.DataBatches;
@@ -202,6 +205,12 @@ public class ShuffleClientImpl extends ShuffleClient {
     this(appUniqueId, conf, userIdentifier, null, null);
   }
 
+  /** Executor RPC and worker channels must both use the current term's credential. */
+  public ShuffleClientImpl(
+      String appUniqueId, CelebornConf conf, UserIdentifier userIdentifier, String password) {
+    this(appUniqueId, conf, userIdentifier, null, password);
+  }
+
   // The driver already owns a live RPC endpoint. Local dispatch preserves
   // the manager's mailbox and avoids a fourth Netty server per operation.
   ShuffleClientImpl(
@@ -234,23 +243,38 @@ public class ShuffleClientImpl extends ShuffleClient {
     authEnabled = conf.authEnabledOnClient();
     dataPushFailureTrackingEnabled = conf.clientAdaptiveOptimizeSkewedPartitionReadEnabled();
 
-    if (localManager != null) {
-      if (!authEnabled || !org.apache.celeborn.common.protocol.RetainedApplication.reserved(appUniqueId)
-          || password == null || password.isEmpty()) {
+    scala.Option<RpcSecurityContext> security = scala.Option.empty();
+    boolean retained = RetainedApplication.reserved(appUniqueId);
+    if (retained || localManager != null || password != null) {
+      if (!authEnabled || !retained || password == null || password.isEmpty()) {
         throw new IllegalArgumentException("Expected authenticated retained endpoint");
       }
       retainedPassword = password;
       lifecycleManagerRef = localManager;
+      if (localManager == null) {
+        security =
+            scala.Option.apply(
+                new RpcSecurityContextBuilder()
+                    .withClientSaslContext(
+                        new ClientSaslContextBuilder()
+                            .withAppId(appUniqueId)
+                            .withSaslUser(appUniqueId)
+                            .withSaslPassword(password)
+                            .build())
+                    .build());
+      }
     }
     rpcEnv =
-        localManager != null ? null : RpcEnv.create(
-            RpcNameConstants.SHUFFLE_CLIENT_SYS,
-            TransportModuleConstants.RPC_APP_CLIENT_MODULE,
-            Utils.localHostName(conf),
-            0,
-            conf,
-            Role.CLIENT(),
-            scala.None$.empty());
+        localManager != null
+            ? null
+            : RpcEnv.create(
+                RpcNameConstants.SHUFFLE_CLIENT_SYS,
+                TransportModuleConstants.RPC_APP_CLIENT_MODULE,
+                Utils.localHostName(conf),
+                0,
+                conf,
+                Role.CLIENT(),
+                security);
 
     String module = TransportModuleConstants.DATA_MODULE;
     dataTransportConf = Utils.fromCelebornConf(conf, module, conf.networkIoThreads(module));
@@ -272,16 +296,6 @@ public class ShuffleClientImpl extends ShuffleClient {
   }
 
   private String retainedPassword;
-
-  /** The Spark driver delivers only this term's credential to its trusted tasks. */
-  public void setupRetainedManagerRef(String host, int port, String password) {
-    if (!authEnabled || !org.apache.celeborn.common.protocol.RetainedApplication.reserved(appUniqueId)
-        || password == null || password.isEmpty() || lifecycleManagerRef != null) {
-      throw new IllegalStateException("Invalid retained client setup");
-    }
-    retainedPassword = password;
-    setupLifecycleManagerRef(host, port);
-  }
 
   protected List<TransportClientBootstrap> createBootstraps() {
     if (retainedPassword != null) {
