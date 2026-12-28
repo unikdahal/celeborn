@@ -245,8 +245,11 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
     val numThreads = nettyEnv.celebornConf.rpcDispatcherNumThreads(availableCores, role)
 
     val pool = ThreadUtils.newDaemonFixedThreadPool(numThreads, "celeborn-dispatcher")
-    logInfo(s"Celeborn dispatcher numThreads: $numThreads")
-    if (endpointVerifierSeparate) {
+    // Netty completes outgoing responses directly. Without a listener there
+    // are no local endpoints and no dispatch or verifier loops to run.
+    if (nettyEnv.config.outboundOnly) {
+      logDebug("Outbound RPC client has no dispatcher threads")
+    } else if (endpointVerifierSeparate) {
       for (i <- 0 until numThreads - 1) {
         pool.execute(new MessageLoop)
       }

@@ -28,6 +28,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.client.TransportClient
+import org.apache.celeborn.common.network.sasl.SecretRegistryImpl
 import org.apache.celeborn.common.protocol.TransportModuleConstants
 import org.apache.celeborn.common.rpc._
 
@@ -54,6 +55,64 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
       None,
       None)
     new NettyRpcEnvFactory().create(config)
+  }
+
+  test("retained service and executor clients ask over SASL without opening listeners") {
+    val app = "rha1_ha00000000000000000000000000000000_1"
+    val password = java.util.UUID.randomUUID().toString
+    val registry = new SecretRegistryImpl()
+    registry.register(app, password)
+    val serverSecurity = RpcSecurityContext(
+      serverSaslContext = Some(new ServerSaslContextBuilder().withSecretRegistry(registry).build()))
+    val clientSecurity = RpcSecurityContext(clientSaslContext = Some(
+      new ClientSaslContextBuilder().withAppId(app).withSaslUser(app)
+        .withSaslPassword(password).build()))
+    val conf = createCelebornConf()
+    val server = RpcEnv.create(
+      "retained-manager",
+      TransportModuleConstants.RPC_LIFECYCLEMANAGER_MODULE,
+      "localhost",
+      0,
+      conf,
+      Role.CLIENT,
+      Some(serverSecurity))
+    try {
+      assert(server.address != null)
+      server.setupEndpoint("echo", new RpcEndpoint {
+        override val rpcEnv: RpcEnv = server
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case msg => context.reply(msg)
+        }
+      })
+      Seq(
+        TransportModuleConstants.RPC_SERVICE_MODULE,
+        TransportModuleConstants.RPC_APP_CLIENT_MODULE).foreach { module =>
+        val client = RpcEnv.create(
+          "retained-client",
+          module,
+          "localhost",
+          0,
+          conf,
+          Role.CLIENT,
+          Some(clientSecurity))
+        try {
+          assert(client.address == null)
+          val ref = client.setupEndpointRef(server.address, "echo")
+          assert(ref.askSync[String]("hello") == "hello")
+          intercept[IllegalArgumentException] {
+            client.setupEndpoint("invalid", new RpcEndpoint {
+              override val rpcEnv: RpcEnv = client
+            })
+          }
+        } finally {
+          client.shutdown()
+          client.awaitTermination()
+        }
+      }
+    } finally {
+      server.shutdown()
+      server.awaitTermination()
+    }
   }
 
   test("non-existent endpoint") {

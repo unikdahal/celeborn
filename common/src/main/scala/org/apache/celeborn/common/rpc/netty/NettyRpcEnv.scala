@@ -153,6 +153,7 @@ class NettyRpcEnv(
   }
 
   override def setupEndpoint(name: String, endpoint: RpcEndpoint): RpcEndpointRef = {
+    require(!config.outboundOnly, "Cannot export an endpoint from an outbound RPC client")
     if (name == RpcNameConstants.WORKER_EP || name == RpcNameConstants.WORKER_INTERNAL_EP) {
       worker = endpoint
     }
@@ -405,6 +406,9 @@ private[celeborn] class NettyRpcEnvFactory extends RpcEnvFactory with Logging {
     val javaSerializerInstance =
       new JavaSerializer(celebornConf).newInstance().asInstanceOf[JavaSerializerInstance]
     val nettyEnv = new NettyRpcEnv(config, javaSerializerInstance)
+    // A null advertised address uses RequestMessage's existing client mode.
+    // The peer replies on the authenticated channel that delivered the ask.
+    if (config.outboundOnly) return nettyEnv
     val startNettyRpcEnv: Int => (NettyRpcEnv, Int) = { actualPort =>
       if (celebornConf.bindWildcardAddress) {
         logInfo(s"Starting RPC Server [${config.name}] on wildcard address with port" +

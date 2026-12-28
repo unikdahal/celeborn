@@ -23,7 +23,7 @@ import scala.concurrent.Future
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.metrics.source.AbstractSource
-import org.apache.celeborn.common.protocol.TransportModuleConstants
+import org.apache.celeborn.common.protocol.{RetainedApplication, TransportModuleConstants}
 import org.apache.celeborn.common.rpc.netty.NettyRpcEnvFactory
 import org.apache.celeborn.common.util.Utils
 
@@ -247,6 +247,16 @@ private[celeborn] case class RpcEnvConfig(
     securityContext: Option[RpcSecurityContext],
     source: Option[AbstractSource]) {
   assert(RpcEnvConfig.VALID_TRANSPORT_MODULES.contains(transportModule))
+
+  // Retained executors call the manager and its service client calls workers
+  // and masters. They never export an endpoint. The manager's separate SASL
+  // server and ordinary client registration flows still need their listeners.
+  val outboundOnly: Boolean =
+    port == 0 && (transportModule == TransportModuleConstants.RPC_SERVICE_MODULE ||
+      transportModule == TransportModuleConstants.RPC_APP_CLIENT_MODULE) &&
+      securityContext.exists(ctx =>
+        ctx.serverSaslContext.isEmpty && ctx.clientSaslContext.exists(client =>
+          !client.addRegistrationBootstrap && RetainedApplication.reserved(client.appId)))
 }
 
 object RpcEnvConfig {
