@@ -43,6 +43,7 @@ import org.apache.celeborn.common.rpc.RpcEndpointAddress;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.rpc.netty.NettyRpcEndpointRef;
+import org.apache.celeborn.service.deploy.master.clustermeta.ha.HAHelper;
 
 public class DefaultMetaSystemSuiteJ {
 
@@ -641,7 +642,7 @@ public class DefaultMetaSystemSuiteJ {
   }
 
   @Test
-  public void testRetainedExpiryComparesObservedHeartbeat() {
+  public void testRetainedExpiryComparesObservedHeartbeat() throws Exception {
     String run = "rha1_ha0123456789abcdef0123456789abcdef_";
     String producer = run + "1";
     statusSystem.handleAppHeartbeat(
@@ -654,7 +655,18 @@ public class DefaultMetaSystemSuiteJ {
     // after the replacement has already renewed the original producer.
     statusSystem.handleAppHeartbeat(
         run + "2", 0, 0, 0, 0, new HashMap<>(), new HashMap<>(), 200L, getNewReqeustId());
-    statusSystem.handleAppLost(producer, getNewReqeustId(), 100L);
+    ResourceProtos.ResourceRequest timeout =
+        ResourceProtos.ResourceRequest.newBuilder()
+            .setCmdType(ResourceProtos.Type.AppLost)
+            .setAppLostRequest(
+                ResourceProtos.AppLostRequest.newBuilder().setAppId(producer).setExpectedHeartbeat(100L))
+            .build();
+    long observed =
+        HAHelper.convertByteStringToRequest(HAHelper.convertRequestToByteString(timeout))
+            .getAppLostRequest()
+            .getExpectedHeartbeat();
+    assertEquals(100L, observed);
+    statusSystem.handleAppLost(producer, getNewReqeustId(), observed);
     statusSystem.updateRequestSlotsMeta(producer + "-2", "host", Collections.emptyMap());
     assertEquals(Long.valueOf(200L), statusSystem.appHeartbeatTime.get(producer));
     assertEquals(Collections.singleton(1), statusSystem.registeredAppAndShuffles.get(producer));

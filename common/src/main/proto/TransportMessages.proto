@@ -475,6 +475,8 @@ message PbBatchUnregisterShuffleResponse {
 message PbApplicationLost {
   string appId = 1;
   string requestId = 2;
+  // Master Raft log only. Field numbers match ResourceProtos.AppLostRequest.
+  int64 expectedHeartbeat = 3;
 }
 
 message PbApplicationLostResponse {
