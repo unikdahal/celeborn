@@ -24,6 +24,56 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("a reused listener fences the preceding authenticated connection") {
+    import org.apache.celeborn.common.CelebornConf
+    import org.apache.celeborn.common.metrics.source.Role
+    import org.apache.celeborn.common.protocol.{RetainedApplication, RpcNameConstants, TransportModuleConstants}
+    import org.apache.celeborn.common.rpc._
+
+    val conf = new CelebornConf(false)
+    def id(term: Int) = RetainedApplication.name("ha" + "3" * 32, term.toLong)
+    def key(term: Int) = "test-password-" + term
+    def acquire(term: Int) = {
+      val lease = RetainedListeners.acquire("localhost", conf, id(term), key(term))
+      val ref = lease.env.setupEndpoint(id(term), new RpcEndpoint {
+        override val rpcEnv: RpcEnv = lease.env
+        override def receiveAndReply(ctx: RpcCallContext): PartialFunction[Any, Unit] = {
+          case "get" => ctx.reply(term)
+        }
+      })
+      (lease, ref)
+    }
+    def client(term: Int) = RpcEnv.create("client", TransportModuleConstants.RPC_APP_CLIENT_MODULE,
+      "localhost", 0, conf, Role.CLIENT, Some(RpcSecurityContext(clientSaslContext = Some(
+        new ClientSaslContextBuilder().withAppId(id(term)).withSaslUser(id(term))
+          .withSaslPassword(key(term)).build()))))
+    val (first, firstRef) = acquire(1)
+    val old = client(1)
+    try {
+      val stale = old.setupEndpointRef(first.env.address, RpcNameConstants.LIFECYCLE_MANAGER_EP)
+      assert(stale.askSync[Int]("get") == 1)
+      first.env.stop(firstRef)
+      first.release()
+      val (second, secondRef) = acquire(2)
+      val current = client(2)
+      try {
+        assert(first.env eq second.env)
+        val fresh = current.setupEndpointRef(second.env.address, RpcNameConstants.LIFECYCLE_MANAGER_EP)
+        assert(fresh.askSync[Int]("get") == 2)
+        intercept[Exception] { stale.askSync[Int]("get") }
+        assert(fresh.askSync[Int]("get") == 2)
+      } finally {
+        current.shutdown()
+        second.env.stop(secondRef)
+        second.release()
+      }
+    } finally {
+      old.shutdown()
+      first.release()
+    }
+  }
+
+
   test("local prefetch and remote mappers share a registration with independent response cursors") {
     import java.nio.ByteBuffer
     import org.apache.celeborn.common.CelebornConf

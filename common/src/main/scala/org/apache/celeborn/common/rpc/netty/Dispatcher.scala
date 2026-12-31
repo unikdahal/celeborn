@@ -40,8 +40,12 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       val endpoint: RpcEndpoint,
       val ref: NettyRpcEndpointRef) {
     val celebornConf = nettyEnv.celebornConf
+    private val label =
+      if (org.apache.celeborn.common.protocol.RetainedApplication.reserved(name))
+        org.apache.celeborn.common.protocol.RpcNameConstants.LIFECYCLE_MANAGER_EP
+      else name
     val inbox =
-      new Inbox(ref, endpoint, celebornConf, new RpcMetricsTracker(name, rpcSource, celebornConf))
+      new Inbox(ref, endpoint, celebornConf, new RpcMetricsTracker(label, rpcSource, celebornConf))
   }
 
   private val endpoints: ConcurrentMap[String, EndpointData] =

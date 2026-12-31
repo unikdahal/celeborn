@@ -643,6 +643,29 @@ private[celeborn] class NettyRpcHandler(
     assert(addr != null)
     val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
     val requestMessage = RequestMessage(nettyEnv, client, message)
+    // The remote client knows only the public manager name. Resolve it to
+    // the authenticated term's private mailbox for both asks and sends.
+    // Keeping the private name through dispatch also fences an in-flight
+    // message that races listener retirement and reacquisition.
+    nettyEnv.securityContext.flatMap(_.serverSaslContext).map(_.secretRegistry) match {
+      case Some(registry: RetainedListenerRegistry) =>
+        val id = client.getClientId
+        require(id != null && registry.isRegistered(id), "Inactive manager credential")
+        val manager = RpcNameConstants.LIFECYCLE_MANAGER_EP
+        requestMessage.receiver.name match {
+          case RpcEndpointVerifier.NAME =>
+            require(requestMessage.content == RpcEndpointVerifier.CheckExistence(manager),
+              "Unexpected endpoint lookup")
+            return new RequestMessage(clientAddr, requestMessage.receiver,
+              RpcEndpointVerifier.CheckExistence(id))
+          case name if name == manager =>
+            val receiver = new NettyRpcEndpointRef(nettyEnv.celebornConf,
+              RpcEndpointAddress(nettyEnv.address, id), nettyEnv)
+            return new RequestMessage(clientAddr, receiver, requestMessage.content)
+          case _ => throw new SecurityException("Invalid manager endpoint")
+        }
+      case _ =>
+    }
     if (requestMessage.senderAddress == null) {
       // Create a new message with the socket address of the client as the sender.
       new RequestMessage(clientAddr, requestMessage.receiver, requestMessage.content)

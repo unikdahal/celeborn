@@ -159,3 +159,9 @@ private[celeborn] class RpcSecurityContextBuilder {
     RpcSecurityContext(clientSaslContext, serverSaslContext)
   }
 }
+
+/** Marker on an exclusively leased driver listener. Authentication alone
+ * does not authorize a connection left open by a retired manager.
+ */
+private[celeborn] final class RetainedListenerRegistry
+  extends org.apache.celeborn.common.network.sasl.SecretRegistryImpl

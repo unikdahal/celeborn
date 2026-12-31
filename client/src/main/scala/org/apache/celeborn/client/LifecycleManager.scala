@@ -202,7 +202,12 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   val ec = ExecutionContext.fromExecutor(rpcSharedThreadPool)
 
   // init driver celeborn LifecycleManager rpc service
-  override val rpcEnv: RpcEnv = RpcEnv.create(
+  private val listener = retainedSecret.filter(_ =>
+    conf.shuffleManagerPort == 0 &&
+      conf.getBoolean("celeborn.client.retained.reuseListener.enabled", false))
+    .map(secret => RetainedListeners.acquire(lifecycleHost, conf, appUniqueId, secret))
+
+  override val rpcEnv: RpcEnv = listener.map(_.env).getOrElse(RpcEnv.create(
     RpcNameConstants.LIFECYCLE_MANAGER_SYS,
     TransportModuleConstants.RPC_LIFECYCLEMANAGER_MODULE,
     lifecycleHost,
@@ -216,8 +221,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       new RpcSecurityContextBuilder()
         .withServerSaslContext(new ServerSaslContextBuilder().withSecretRegistry(registry).build())
         .build()
-    })
-  rpcEnv.setupEndpoint(RpcNameConstants.LIFECYCLE_MANAGER_EP, this)
+    }))
+  rpcEnv.setupEndpoint(if (listener.isDefined) appUniqueId else RpcNameConstants.LIFECYCLE_MANAGER_EP, this)
 
   logInfo(s"Starting LifecycleManager on ${rpcEnv.address}")
 
@@ -325,6 +330,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
 
   override def onStop(): Unit = {
+    try closeManager() finally listener.foreach(_.release())
+  }
+
+  private def closeManager(): Unit = {
     checkForShuffleRemoval.cancel(true)
     ThreadUtils.shutdown(forwardMessageThread)
 
@@ -334,7 +343,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     heartbeater.stop()
 
     masterClient.close()
-    if (rpcEnv != null) {
+    if (rpcEnv != null && listener.isEmpty) {
       // onStop runs inside this dispatcher. Waiting for its own thread would
       // prevent the outbound SASL environment and callbacks from ever closing.
       rpcEnv.shutdown()
