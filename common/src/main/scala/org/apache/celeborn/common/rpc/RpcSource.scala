@@ -20,10 +20,14 @@ package org.apache.celeborn.common.rpc
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.metrics.source.AbstractSource
 
-class RpcSource(conf: CelebornConf, role: String) extends AbstractSource(conf, role) {
+class RpcSource(conf: CelebornConf, role: String, hasInbox: Boolean)
+  extends AbstractSource(conf, role) {
+  def this(conf: CelebornConf, role: String) = this(conf, role, true)
+
   override def sourceName: String = "RPC"
 
-  startCleaner()
+  // Outbound-only clients cannot register an inbox or accumulate queue timers.
+  if (hasInbox) startCleaner()
 }
 
 object RpcSource {

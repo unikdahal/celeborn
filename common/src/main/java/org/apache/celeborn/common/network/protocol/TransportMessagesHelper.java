@@ -17,9 +17,6 @@
 
 package org.apache.celeborn.common.network.protocol;
 
-import java.util.concurrent.Future;
-import java.util.concurrent.ScheduledExecutorService;
-
 import com.google.protobuf.ExtensionRegistry;
 
 import org.apache.celeborn.common.protocol.TransportMessages;
@@ -27,22 +24,14 @@ import org.apache.celeborn.common.util.ThreadUtils;
 
 public class TransportMessagesHelper {
 
-  private final ScheduledExecutorService transportMessagesRunner;
-  private final Future<?> runTransportMessagesStaticBlockerTask;
-
-  public TransportMessagesHelper() {
-    transportMessagesRunner =
-        ThreadUtils.newDaemonSingleThreadScheduledExecutor("transport-messages-runner");
-    runTransportMessagesStaticBlockerTask =
-        transportMessagesRunner.submit(
-            () ->
-                // Pre-run TransportMessages static code blocks to improve performance of protobuf
-                // serialization.
-                TransportMessages.registerAllExtensions(ExtensionRegistry.newInstance()));
+  // Protobuf static initialization is classloader-wide. Let the one daemon
+  // terminate on completion. No client owns it or may cancel another's warmup.
+  static {
+    ThreadUtils.namedSingleThreadFactory("transport-messages-runner")
+        .newThread(() -> TransportMessages.registerAllExtensions(ExtensionRegistry.newInstance()))
+        .start();
   }
 
-  public void close() {
-    runTransportMessagesStaticBlockerTask.cancel(true);
-    ThreadUtils.shutdown(transportMessagesRunner);
-  }
+  /** Retained for binary compatibility with existing clients. */
+  public void close() {}
 }

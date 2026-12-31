@@ -55,7 +55,7 @@ class NettyRpcEnv(
     config.transportModule,
     celebornConf.rpcIoThreads.getOrElse(config.numUsableCores))
 
-  private val _rpcSource: RpcSource = new RpcSource(celebornConf, config.role)
+  private val _rpcSource: RpcSource = new RpcSource(celebornConf, config.role, !config.outboundOnly)
 
   private[netty] val dispatcher: Dispatcher = new Dispatcher(this, _rpcSource)
 

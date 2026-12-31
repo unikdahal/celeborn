@@ -1372,6 +1372,9 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     val (locsWithNullEndpoint, locs) = workerPartitionLocations.partition(_._1.endpoint == null)
     val completion = new RpcCompletion
     val futures = new LinkedBlockingQueue[(Future[ReserveSlotsResponse], WorkerInfo)]()
+    // ask() only submits the RPC. With one destination there is no fanout
+    // to parallelize. Leave the asynchronous reply and retry paths intact.
+    val submit = if (locs.size <= 1) ThreadUtils.sameThread else ec
     val outFutures = locs.map { case (workerInfo, (primaryLocations, replicaLocations)) =>
       Future {
         val future = workerInfo.endpoint.ask[ReserveSlotsResponse](
@@ -1389,12 +1392,12 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
             partitionSplitEnabled = true,
             isSegmentGranularityVisible = isSegmentGranularityVisible))
         futures.add((completion.track(future), workerInfo))
-      }(ec)
+      }(submit)
     }
     val cbf =
       implicitly[
         CanBuildFrom[mutable.Iterable[Future[Boolean]], Boolean, mutable.Iterable[Boolean]]]
-    val futureSeq = Future.sequence(outFutures)(cbf, ec)
+    val futureSeq = Future.sequence(outFutures)(cbf, submit)
     awaitResult(futureSeq, Duration.Inf)
 
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(rpcAskTimeoutMs)

@@ -39,7 +39,7 @@ import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType}
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.util.{CollectionUtils, JavaUtils, Utils}
+import org.apache.celeborn.common.util.{CollectionUtils, JavaUtils, ThreadUtils, Utils}
 // Can Remove this if celeborn don't support scala211 in future
 import org.apache.celeborn.common.util.FunctionConverter._
 import org.apache.celeborn.common.util.ThreadUtils.awaitResult
@@ -309,6 +309,9 @@ abstract class CommitHandler(
     val futures = new LinkedBlockingQueue[CommitFutureWithStatus]()
 
     val startTime = System.currentTimeMillis()
+    // ask() only submits the RPC. With one destination there is no fanout
+    // to parallelize. Leave the asynchronous reply and retry paths intact.
+    val submit = if (params.size <= 1) ThreadUtils.sameThread else ec
     val outFutures = params.filter(param =>
       !CollectionUtils.isEmpty(param.primaryIds) ||
         !CollectionUtils.isEmpty(param.replicaIds)) map { param =>
@@ -324,12 +327,12 @@ abstract class CommitHandler(
         val future = completion.track(commitFiles(param.worker, msg))
 
         futures.add(CommitFutureWithStatus(future, msg, param.worker, 1, startTime))
-      }(ec)
+      }(submit)
     }
     val cbf =
       implicitly[
         CanBuildFrom[ArrayBuffer[Future[Boolean]], Boolean, ArrayBuffer[Boolean]]]
-    val futureSeq = Future.sequence(outFutures)(cbf, ec)
+    val futureSeq = Future.sequence(outFutures)(cbf, submit)
     awaitResult(futureSeq, Duration.Inf)
 
     val timeout = clientRpcCommitFilesAskTimeout.duration.toMillis
