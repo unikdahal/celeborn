@@ -145,7 +145,11 @@ class RpcCompletionSuite extends CelebornFunSuite {
       val local = new LocalNettyRpcCallContext(env.address, first)
       def remote = new RemoteNettyRpcCallContext(env, callback, env.address, null)
       var cached: ByteBuffer = null
-      LifecycleManager.replyReduce(Seq(local, remote, remote), response, bytes => cached = bytes)
+      val broken = new RemoteNettyRpcCallContext(env, new RpcResponseCallback {
+        override def onSuccess(bytes: ByteBuffer): Unit = throw new java.io.IOException("closed")
+        override def onFailure(error: Throwable): Unit = fail("duplicate callback")
+      }, env.address, null)
+      LifecycleManager.replyReduce(Seq(local, remote, broken, remote), response, bytes => cached = bytes)
       assert(first.future.value.get.get == response)
       assert(cached.remaining() > 0 && sizes == Vector.fill(2)(cached.remaining()))
     } finally {

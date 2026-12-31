@@ -72,14 +72,24 @@ object LifecycleManager {
       response: RegisterShuffleResponse,
       cache: ByteBuffer => Unit): Unit = {
     var serialized: ByteBuffer = null
-    waiters.foreach {
-      case remote: RemoteNettyRpcCallContext if response.status == StatusCode.SUCCESS =>
-        if (serialized == null) {
-          serialized = remote.nettyEnv.serialize(response)
-          cache(serialized)
+    waiters.foreach { waiter =>
+      // One connection may have disappeared while the registration was in
+      // flight. Never re-complete it or strand the remaining waiters.
+      Utils.tryLogNonFatalError {
+        waiter match {
+          case remote: RemoteNettyRpcCallContext if response.status == StatusCode.SUCCESS =>
+            if (serialized == null) {
+              try {
+                serialized = remote.nettyEnv.serialize(response)
+              } catch {
+                case scala.util.control.NonFatal(e) => remote.callback.onFailure(e)
+              }
+              if (serialized != null) Utils.tryLogNonFatalError(cache(serialized))
+            }
+            if (serialized != null) remote.callback.onSuccess(serialized.duplicate())
+          case local => local.reply(response)
         }
-        remote.callback.onSuccess(serialized.duplicate())
-      case local => local.reply(response)
+      }
     }
   }
 

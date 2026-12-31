@@ -642,15 +642,22 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel().remoteAddress().asInstanceOf[InetSocketAddress]
     assert(addr != null)
     val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
+    // Check authority before deserializing anything from a retired channel.
+    // Keep the term in the mailbox name to fence a concurrent reassignment
+    // between authorization and dispatch.
+    val principal = nettyEnv.securityContext.flatMap(_.serverSaslContext).flatMap {
+      _.secretRegistry match {
+        case registry: RetainedListenerRegistry =>
+          val id = client.getClientId
+          if (id == null || !registry.isRegistered(id))
+            throw new SecurityException("Inactive manager credential")
+          Some(id)
+        case _ => None
+      }
+    }
     val requestMessage = RequestMessage(nettyEnv, client, message)
-    // The remote client knows only the public manager name. Resolve it to
-    // the authenticated term's private mailbox for both asks and sends.
-    // Keeping the private name through dispatch also fences an in-flight
-    // message that races listener retirement and reacquisition.
-    nettyEnv.securityContext.flatMap(_.serverSaslContext).map(_.secretRegistry) match {
-      case Some(registry: RetainedListenerRegistry) =>
-        val id = client.getClientId
-        require(id != null && registry.isRegistered(id), "Inactive manager credential")
+    principal match {
+      case Some(id) =>
         val manager = RpcNameConstants.LIFECYCLE_MANAGER_EP
         requestMessage.receiver.name match {
           case RpcEndpointVerifier.NAME =>
