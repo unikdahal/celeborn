@@ -283,7 +283,7 @@ public class ShuffleClientImpl extends ShuffleClient {
     pushDataRetryPool =
         ThreadUtils.newDaemonCachedThreadPool("celeborn-retry-sender", pushDataRetryThreads, 60);
 
-    reviveManager = new ReviveManager(this, conf);
+    reviveManager = new ReviveManager(this, conf, retained);
 
     if (conf.hasS3Storage()) {
       Map<StorageInfo.Type, FileSystem> hadoopFs = getHadoopFs(conf);

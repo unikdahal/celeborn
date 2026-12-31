@@ -24,6 +24,49 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("on-demand timers start once and cannot restart after concurrent cancellation") {
+    import java.util.concurrent.{Callable, CountDownLatch, Executors}
+    import java.util.concurrent.atomic.AtomicInteger
+
+    val executor = Executors.newSingleThreadScheduledExecutor()
+    val workers = Executors.newFixedThreadPool(8)
+    try {
+      val started = new AtomicInteger()
+      val ticked = new CountDownLatch(1)
+      def task() = new OnDemandTask({
+        started.incrementAndGet()
+        Some(executor.scheduleWithFixedDelay(new Runnable {
+          override def run(): Unit = ticked.countDown()
+        }, 0, 1, TimeUnit.DAYS))
+      })
+      val running = task()
+      val cancelled = task()
+      cancelled.cancel()
+      cancelled.ensureStarted()
+      assert(started.get() == 0)
+      val first = (1 to 32).map(_ => workers.submit(new Callable[Unit] {
+        override def call(): Unit = running.ensureStarted()
+      }))
+      first.foreach(_.get(10, TimeUnit.SECONDS))
+      assert(ticked.await(10, TimeUnit.SECONDS) && started.get() == 1)
+      running.cancel()
+      val racing = task()
+      val calls = (1 to 32).map(i => workers.submit(new Callable[Unit] {
+        override def call(): Unit = if (i % 3 == 0) racing.cancel() else racing.ensureStarted()
+      }))
+      calls.foreach(_.get(10, TimeUnit.SECONDS))
+      val count = started.get()
+      racing.ensureStarted()
+      assert(count <= 2 && count == started.get())
+      executor.shutdown()
+      assert(executor.awaitTermination(10, TimeUnit.SECONDS))
+    } finally {
+      workers.shutdownNow()
+      executor.shutdownNow()
+    }
+  }
+
+
   test("a reused listener fences the preceding authenticated connection") {
     import org.apache.celeborn.common.CelebornConf
     import org.apache.celeborn.common.metrics.source.Role

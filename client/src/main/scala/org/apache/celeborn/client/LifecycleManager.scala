@@ -153,7 +153,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private val mockDestroyFailure = conf.testMockDestroySlotsFailure
   private val authEnabled = conf.authEnabledOnClient
   private var applicationMeta: ApplicationMeta = _
-  private val retained = RetainedApplication.reserved(appUniqueId)
+  private[client] val retained = RetainedApplication.reserved(appUniqueId)
   require(!retained || (authEnabled && !conf.applicationUnregisterEnabled),
     "Retained shuffles require SASL and master-managed expiry")
   private val retainedSecret = if (retained) Some(RetainedApplication.password(appUniqueId)) else None
@@ -193,7 +193,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   // Threads
   private val forwardMessageThread =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("master-message-forwarder")
-  private var checkForShuffleRemoval: ScheduledFuture[_] = _
+  private val removal = new OnDemandTask(Some(scheduleRemovals()))
   val rpcSharedThreadPool =
     ThreadUtils.newDaemonCachedThreadPool(
       "celeborn-client-lifecycle-manager-shared-rpc-pool",
@@ -316,9 +316,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     releasePartitionManager.start()
   }
 
-  override def onStart(): Unit = {
+  override def onStart(): Unit = if (!retained) removal.ensureStarted()
+
+  private def scheduleRemovals(): ScheduledFuture[_] = {
     // noinspection ConvertExpressionToSAM
-    checkForShuffleRemoval = forwardMessageThread.scheduleWithFixedDelay(
+    forwardMessageThread.scheduleWithFixedDelay(
       new Runnable {
         override def run(): Unit = Utils.tryLogNonFatalError {
           self.send(RemoveExpiredShuffle)
@@ -334,7 +336,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
 
   private def closeManager(): Unit = {
-    checkForShuffleRemoval.cancel(true)
+    removal.cancel()
     ThreadUtils.shutdown(forwardMessageThread)
 
     commitManager.stop()
@@ -1324,6 +1326,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     celebornShuffleIdToAppShuffleIdMap.remove(shuffleId)
     // add shuffleKey to delay shuffle removal set
     unregisterShuffleTime.put(shuffleId, System.currentTimeMillis())
+    if (retained) removal.ensureStarted()
 
     logInfo(s"Unregister for $shuffleId success.")
   }

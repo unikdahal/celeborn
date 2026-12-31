@@ -91,7 +91,7 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
     } else {
       None
     }
-  private var batchHandleCommitPartition: Option[ScheduledFuture[_]] = _
+  private val timer = new OnDemandTask(scheduleBatches())
   private val commitRetryScheduler: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("commit-retry-scheduler")
   private val commitHandlers = JavaUtils.newConcurrentHashMap[PartitionType, CommitHandler]()
@@ -99,7 +99,11 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
   def start(): Unit = {
     lifecycleManager.registerWorkerStatusListener(new ShutdownWorkerListener)
 
-    batchHandleCommitPartition = batchHandleCommitPartitionSchedulerThread.map {
+    if (!lifecycleManager.retained) timer.ensureStarted()
+  }
+
+  private def scheduleBatches(): Option[ScheduledFuture[_]] = {
+    batchHandleCommitPartitionSchedulerThread.map {
       _.scheduleWithFixedDelay(
         new Runnable {
           override def run(): Unit = {
@@ -173,8 +177,9 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
   }
 
   def stop(): Unit = {
-    batchHandleCommitPartition.foreach(_.cancel(true))
+    timer.cancel()
     batchHandleCommitPartitionSchedulerThread.foreach(ThreadUtils.shutdown(_))
+    batchHandleCommitPartitionExecutors.shutdown()
     ThreadUtils.shutdown(commitRetryScheduler)
   }
 
@@ -265,6 +270,7 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
       shuffleCommittedInfo.synchronized {
         shuffleCommittedInfo.unhandledPartitionLocations.add(partitionLocation)
       }
+      if (lifecycleManager.retained) timer.ensureStarted()
     }
   }
 
@@ -361,6 +367,8 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
                 shuffleCommittedInfo.unhandledPartitionLocations.addAll(
                   needCommitPartitionLocations)
               }
+              if (lifecycleManager.retained && batchHandleCommitPartitionEnabled &&
+                  !needCommitPartitionLocations.isEmpty) timer.ensureStarted()
             }
         }
       }

@@ -36,16 +36,27 @@ class ReviveManager {
 
   LinkedBlockingQueue<ReviveRequest> requestQueue = new LinkedBlockingQueue<>();
   private final int batchSize;
+  private final long interval;
+  private boolean started;
   ShuffleClientImpl shuffleClient;
   private final ScheduledExecutorService batchReviveRequestScheduler =
       ThreadUtils.newDaemonSingleThreadScheduledExecutor(
           "celeborn-client-lifecycle-manager-batch-revive-scheduler");
 
-  public ReviveManager(ShuffleClientImpl shuffleClient, CelebornConf conf) {
+  ReviveManager(ShuffleClientImpl shuffleClient, CelebornConf conf, boolean retained) {
     this.shuffleClient = shuffleClient;
     this.batchSize = conf.clientPushReviveBatchSize();
 
-    long interval = conf.clientPushReviveInterval();
+    interval = conf.clientPushReviveInterval();
+    if (!retained) {
+      start(interval);
+    }
+  }
+
+  private synchronized void start(long initialDelay) {
+    if (started || batchReviveRequestScheduler.isShutdown()) {
+      return;
+    }
     batchReviveRequestScheduler.scheduleWithFixedDelay(
         () -> {
           Map<Integer, Set<ReviveRequest>> shuffleMap = new HashMap<>();
@@ -110,9 +121,10 @@ class ReviveManager {
             // `celeborn.client.push.revive.batchSize`
           } while (requestQueue.size() > batchSize / 2);
         },
-        interval,
+        initialDelay,
         interval,
         TimeUnit.MILLISECONDS);
+    started = true;
   }
 
   public void addRequest(ReviveRequest request) {
@@ -120,12 +132,16 @@ class ReviveManager {
     // This sync is necessary to ensure the add action is atomic
     try {
       requestQueue.put(request);
+      start(0);
     } catch (InterruptedException e) {
       logger.error("Exception when put into requests!", e);
     }
   }
 
   public void close() {
+    synchronized (this) {
+      batchReviveRequestScheduler.shutdown();
+    }
     ThreadUtils.shutdown(batchReviveRequestScheduler);
   }
 }

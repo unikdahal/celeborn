@@ -48,10 +48,14 @@ class ReleasePartitionManager(
     } else {
       None
     }
-  private var batchHandleReleasePartition: Option[ScheduledFuture[_]] = _
+  private val timer = new OnDemandTask(scheduleBatches())
 
   def start(): Unit = {
-    batchHandleReleasePartition = batchHandleReleasePartitionSchedulerThread.map {
+    if (!lifecycleManager.retained) timer.ensureStarted()
+  }
+
+  private def scheduleBatches(): Option[ScheduledFuture[_]] = {
+    batchHandleReleasePartitionSchedulerThread.map {
       // noinspection ConvertExpressionToSAM
       _.scheduleWithFixedDelay(
         new Runnable {
@@ -104,8 +108,9 @@ class ReleasePartitionManager(
   }
 
   def stop(): Unit = {
-    batchHandleReleasePartition.foreach(_.cancel(true))
+    timer.cancel()
     batchHandleReleasePartitionSchedulerThread.foreach(ThreadUtils.shutdown(_))
+    batchHandleReleasePartitionExecutors.shutdown()
   }
 
   def releasePartition(shuffleId: Int, partitionId: Int): Unit = {
@@ -115,6 +120,7 @@ class ReleasePartitionManager(
       unReleasedPartitionIdRequestSet.synchronized {
         unReleasedPartitionIdRequestSet.add(partitionId)
       }
+      if (lifecycleManager.retained) timer.ensureStarted()
     } else {
       val destroyResource = new WorkerResource
       lifecycleManager.workerSnapshots(shuffleId).asScala.foreach {

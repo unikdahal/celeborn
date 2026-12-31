@@ -72,7 +72,7 @@ class ChangePartitionManager(
       None
     }
 
-  private var batchHandleChangePartition: Option[ScheduledFuture[_]] = _
+  private val timer = new OnDemandTask(scheduleBatches())
 
   private val testRetryRevive = conf.testRetryRevive
 
@@ -80,7 +80,11 @@ class ChangePartitionManager(
   private val dynamicResourceUnavailableFactor = conf.clientShuffleDynamicResourceFactor
 
   def start(): Unit = {
-    batchHandleChangePartition = batchHandleChangePartitionSchedulerThread.map {
+    if (!lifecycleManager.retained) timer.ensureStarted()
+  }
+
+  private def scheduleBatches(): Option[ScheduledFuture[_]] = {
+    batchHandleChangePartitionSchedulerThread.map {
       // noinspection ConvertExpressionToSAM
       _.scheduleWithFixedDelay(
         new Runnable {
@@ -129,8 +133,9 @@ class ChangePartitionManager(
   }
 
   def stop(): Unit = {
-    batchHandleChangePartition.foreach(_.cancel(true))
+    timer.cancel()
     batchHandleChangePartitionSchedulerThread.foreach(ThreadUtils.shutdown(_))
+    batchHandleChangePartitionExecutors.shutdown()
   }
 
   val rpcContextRegisterFunc
@@ -204,7 +209,7 @@ class ChangePartitionManager(
     }
     if (!batchHandleChangePartitionEnabled) {
       handleRequestPartitions(shuffleId, Array(changePartition), isSegmentGranularityVisible)
-    }
+    } else if (lifecycleManager.retained) timer.ensureStarted()
   }
 
   private def getLatestPartition(
