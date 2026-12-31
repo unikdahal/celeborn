@@ -63,6 +63,7 @@ import org.apache.celeborn.common.network.sasl.SaslClientBootstrap;
 import org.apache.celeborn.common.network.sasl.SaslCredentials;
 import org.apache.celeborn.common.network.server.BaseMessageHandler;
 import org.apache.celeborn.common.network.util.TransportConf;
+import org.apache.celeborn.common.network.util.TransportFrameDecoder;
 import org.apache.celeborn.common.protocol.*;
 import org.apache.celeborn.common.protocol.message.ControlMessages.*;
 import org.apache.celeborn.common.protocol.message.StatusCode;
@@ -709,6 +710,30 @@ public class ShuffleClientImpl extends ShuffleClient {
       } else {
         throw e;
       }
+    }
+  }
+
+  /**
+   * Overlap the first push handshake with native map execution. Only the registered
+   * location for the sole destination is eligible. The pooled channel still belongs to
+   * this authenticated client. No frame, batch ID or commit is created here.
+   */
+  public void warmRetainedPush(int shuffleId, int numMappers)
+      throws CelebornIOException, InterruptedException {
+    if (retainedPassword == null || dataClientFactory == null) {
+      throw new IllegalStateException("Expected an authenticated retained shuffle client");
+    }
+    ConcurrentHashMap<Integer, PartitionLocation> locations =
+        getPartitionLocation(shuffleId, numMappers, 1);
+    PartitionLocation loc = locations.get(0);
+    if (loc == null || locations.size() != 1) {
+      throw new IllegalStateException("Expected a single registered partition");
+    }
+    try {
+      // One attempt only. The normal push still checks liveness and owns retry/revive.
+      dataClientFactory.createClient(loc.getHost(), loc.getPushPort(), 0, new TransportFrameDecoder());
+    } catch (IOException e) {
+      logger.debug("Speculative retained push connection unavailable for shuffle {}", shuffleId);
     }
   }
 
