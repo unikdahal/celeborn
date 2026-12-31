@@ -317,8 +317,9 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
 
     masterClient.close()
     if (rpcEnv != null) {
+      // onStop runs inside this dispatcher. Waiting for its own thread would
+      // prevent the outbound SASL environment and callbacks from ever closing.
       rpcEnv.shutdown()
-      rpcEnv.awaitTermination()
     }
     if (authEnabled) {
       if (masterRpcEnvInUse != null) {
@@ -330,6 +331,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         workerRpcEnvInUse.awaitTermination()
       }
     }
+    rpcSharedThreadPool.shutdown()
     messagesHelper.close()
   }
 

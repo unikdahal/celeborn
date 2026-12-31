@@ -41,6 +41,10 @@ public class TransportConf {
     this.celebornConf = celebornConf;
   }
 
+  public boolean shareClientLoops() {
+    return celebornConf.getBoolean("celeborn.client.io.shareEventLoops.enabled", false);
+  }
+
   public String getModuleName() {
     return module;
   }

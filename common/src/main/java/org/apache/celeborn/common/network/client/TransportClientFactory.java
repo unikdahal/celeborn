@@ -35,7 +35,9 @@ import com.google.common.collect.Lists;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.*;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
@@ -96,7 +98,9 @@ public class TransportClientFactory implements Closeable {
 
   private final int sendBuf;
   private final Class<? extends Channel> socketChannelClass;
-  private EventLoopGroup workerGroup;
+  private final EventLoopGroup workerGroup;
+  private final ClientLoops loops;
+  private final DefaultChannelGroup ownedChannels;
   protected ByteBufAllocator allocator;
   private final int maxClientConnectRetries;
   private final int maxClientConnectRetryWaitTimeMs;
@@ -118,12 +122,6 @@ public class TransportClientFactory implements Closeable {
     IOMode ioMode = IOMode.valueOf(conf.ioMode());
     this.socketChannelClass = NettyUtils.getClientChannelClass(ioMode);
     logger.info("Module {} mode {} threads {}", conf.getModuleName(), ioMode, conf.clientThreads());
-    this.workerGroup =
-        NettyUtils.createEventLoop(
-            ioMode,
-            conf.clientThreads(),
-            conf.conflictAvoidChooserEnable(),
-            conf.getModuleName() + "-client");
     // Always disable thread-local cache when creating pooled ByteBuf allocator for TransportClients
     // because the ByteBufs are allocated by the event loop thread, but released by the executor
     // thread rather than the event loop thread. Those thread-local caches actually delay the
@@ -132,6 +130,17 @@ public class TransportClientFactory implements Closeable {
         NettyUtils.getByteBufAllocator(conf, context.getSource(), false, conf.clientThreads());
     this.maxClientConnectRetries = conf.maxIORetries();
     this.maxClientConnectRetryWaitTimeMs = conf.ioRetryWaitTimeMs();
+    String module = conf.getModuleName();
+    int threads = conf.clientThreads();
+    boolean chooser = conf.conflictAvoidChooserEnable();
+    loops = conf.shareClientLoops() ? ClientLoops.acquire(module, ioMode, threads, chooser) : null;
+    workerGroup =
+        loops == null
+            ? NettyUtils.createEventLoop(ioMode, threads, chooser, module + "-client")
+            : loops.group();
+    // stayClosed covers late connects, including unpooled and failed TLS handshakes.
+    ownedChannels =
+        loops == null ? null : new DefaultChannelGroup(ImmediateEventExecutor.INSTANCE, true);
   }
 
   /**
@@ -317,6 +326,9 @@ public class TransportClientFactory implements Closeable {
     // Connect to the remote server
     long preConnect = System.nanoTime();
     ChannelFuture cf = bootstrap.connect(address);
+    if (ownedChannels != null) {
+      ownedChannels.add(cf.channel());
+    }
     if (connectTimeoutMs <= 0) {
       awaitWithChannelCleanup(
           () -> {
@@ -448,7 +460,10 @@ public class TransportClientFactory implements Closeable {
     connectionPool.clear();
 
     // SPARK-19147
-    if (workerGroup != null && !workerGroup.isShuttingDown()) {
+    if (loops != null) {
+      ownedChannels.close();
+      loops.close();
+    } else if (!workerGroup.isShuttingDown()) {
       workerGroup.shutdownGracefully();
     }
   }
