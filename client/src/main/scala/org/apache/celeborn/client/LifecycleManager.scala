@@ -65,6 +65,24 @@ import org.apache.celeborn.common.util.Utils.UNKNOWN_APP_SHUFFLE_ID
 import org.apache.celeborn.common.write.LocationPushFailedBatches
 
 object LifecycleManager {
+  // Local registration prefetch can win the race while remote mappers join.
+  // Serialize on the first remote waiter regardless of who initiated the RPC.
+  private[client] def replyReduce(
+      waiters: Iterable[RpcCallContext],
+      response: RegisterShuffleResponse,
+      cache: ByteBuffer => Unit): Unit = {
+    var serialized: ByteBuffer = null
+    waiters.foreach {
+      case remote: RemoteNettyRpcCallContext if response.status == StatusCode.SUCCESS =>
+        if (serialized == null) {
+          serialized = remote.nettyEnv.serialize(response)
+          cache(serialized)
+        }
+        remote.callback.onSuccess(serialized.duplicate())
+      case local => local.reply(response)
+    }
+  }
+
   // shuffle id -> partition id -> partition locations
   type ShuffleFileGroups =
     ConcurrentHashMap[Int, ConcurrentHashMap[Integer, util.Set[PartitionLocation]]]
@@ -697,7 +715,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
                           serdeVersion))
                     }
                   })
-                rpcContext.asInstanceOf[RemoteNettyRpcCallContext].callback.onSuccess(cachedMsg)
+                rpcContext.asInstanceOf[RemoteNettyRpcCallContext].callback.onSuccess(cachedMsg.duplicate())
               }
             case _ =>
               throw new UnsupportedOperationException(s"Not support $partitionType yet")
@@ -758,20 +776,14 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     // Reply to all RegisterShuffle request for current shuffle id.
     def replyRegisterShuffle(response: RegisterShuffleResponse): Unit = {
       registeringShuffleRequest.synchronized {
-        val serializedMsg: Option[ByteBuffer] = partitionType match {
-          case PartitionType.REDUCE =>
-            context.context match {
-              case remoteContext: RemoteNettyRpcCallContext =>
-                if (response.status == StatusCode.SUCCESS) {
-                  Option(remoteContext.nettyEnv.serialize(
-                    response))
-                } else {
-                  Option.empty
-                }
-
-              case _ => Option.empty
-            }
-          case _ => Option.empty
+        if (partitionType == PartitionType.REDUCE) {
+          Option(registeringShuffleRequest.remove(shuffleId)).foreach { pending =>
+            LifecycleManager.replyReduce(
+              pending.asScala.iterator.map(_.context).toVector,
+              response,
+              bytes => registerShuffleResponseRpcCache.put(shuffleId, bytes))
+          }
+          return
         }
 
         val locations = response.partitionLocations
@@ -793,15 +805,6 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
                   // when register not success, need reply origin response,
                   // otherwise will lost original exception message
                   context.reply(response)
-                }
-              case PartitionType.REDUCE =>
-                if (context.context.isInstanceOf[
-                    LocalNettyRpcCallContext] || response.status != StatusCode.SUCCESS) {
-                  context.reply(response)
-                } else {
-                  registerShuffleResponseRpcCache.put(shuffleId, serializedMsg.get)
-                  context.context.asInstanceOf[RemoteNettyRpcCallContext].callback.onSuccess(
-                    serializedMsg.get)
                 }
               case _ =>
                 throw new UnsupportedOperationException(s"Not support $partitionType yet")

@@ -24,6 +24,43 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("local prefetch and remote mappers share a registration with independent response cursors") {
+    import java.nio.ByteBuffer
+    import org.apache.celeborn.common.CelebornConf
+    import org.apache.celeborn.common.metrics.source.Role
+    import org.apache.celeborn.common.network.client.RpcResponseCallback
+    import org.apache.celeborn.common.network.protocol.SerdeVersion
+    import org.apache.celeborn.common.protocol.TransportModuleConstants
+    import org.apache.celeborn.common.protocol.message.ControlMessages.RegisterShuffleResponse
+    import org.apache.celeborn.common.protocol.message.StatusCode
+    import org.apache.celeborn.common.rpc.RpcEnv
+    import org.apache.celeborn.common.rpc.netty._
+
+    val env = RpcEnv.create("test", TransportModuleConstants.RPC_MODULE, "localhost", 0,
+      new CelebornConf(), Role.CLIENT, None).asInstanceOf[NettyRpcEnv]
+    try {
+      val response = RegisterShuffleResponse(StatusCode.SUCCESS, Array.empty, SerdeVersion.V1)
+      var sizes = Vector.empty[Int]
+      val callback = new RpcResponseCallback {
+        override def onSuccess(bytes: ByteBuffer): Unit = {
+          sizes :+= bytes.remaining()
+          bytes.position(bytes.limit())
+        }
+        override def onFailure(error: Throwable): Unit = throw error
+      }
+      val first = Promise[Any]()
+      val local = new LocalNettyRpcCallContext(env.address, first)
+      def remote = new RemoteNettyRpcCallContext(env, callback, env.address, null)
+      var cached: ByteBuffer = null
+      LifecycleManager.replyReduce(Seq(local, remote, remote), response, bytes => cached = bytes)
+      assert(first.future.value.get.get == response)
+      assert(cached.remaining() > 0 && sizes == Vector.fill(2)(cached.remaining()))
+    } finally {
+      env.shutdown()
+      env.awaitTermination()
+    }
+  }
+
   test("completion racing the wait cannot be lost or exhaust the retry budget") {
     val completion = new RpcCompletion
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
