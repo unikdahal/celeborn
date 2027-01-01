@@ -24,6 +24,37 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("retained task routing leaves control cold and never rolls back a revived location") {
+    import org.apache.celeborn.common.CelebornConf
+    import org.apache.celeborn.common.identity.UserIdentifier
+    import org.apache.celeborn.common.protocol.PartitionLocation
+    val app = "rha1_ha00000000000000000000000000000001_1"
+    val conf = new CelebornConf()
+    conf.set("celeborn.auth.enabled", "true")
+    conf.set("celeborn.client.shuffle.integrityCheck.enabled", "false")
+    val user = new UserIdentifier("tenant", "test")
+    val client = new RetainedTaskClient(app, conf, user, java.util.UUID.randomUUID().toString,
+      "localhost", 1)
+    def location(epoch: Int) = new PartitionLocation(0, epoch, "localhost",
+      1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY, null)
+    try {
+      intercept[IllegalArgumentException](client.seedSingle(app + "1", 1, location(1)))
+      assert(client.reducePartitionMap.isEmpty)
+      client.seedSingle(app, 1, location(1))
+      val slots = client.getPartitionLocation(1, 2, 1)
+      slots.put(0, location(2))
+      client.seedSingle(app, 1, location(1))
+      assert(client.getPartitionLocation(1, 2, 1).get(0).getEpoch == 2)
+      client.drainRetainedAttempt(1, 0, 9)
+      assert(!client.managerOpened)
+      val bytes = new java.io.ByteArrayOutputStream()
+      val out = new java.io.ObjectOutputStream(bytes)
+      try intercept[java.io.NotSerializableException](out.writeObject(client.lifecycleManagerRef))
+      finally out.close()
+    } finally client.shutdown()
+    assert(!client.managerOpened)
+  }
+
   test("split commits drain on last completion and retain errors after the count reaches zero") {
     import java.io.IOException
     import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeoutException}
