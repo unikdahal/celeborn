@@ -95,7 +95,7 @@ abstract private[worker] class Flusher(
                 lastBeginFlushTime.set(index, -1)
               }
               Utils.tryLogNonFatalError(returnBuffer(task.buffer, task.keepBuffer))
-              task.notifier.numPendingFlushes.decrementAndGet()
+              task.notifier.completed(task.notifier.numPendingFlushes)
             }
           }
         }

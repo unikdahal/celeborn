@@ -20,7 +20,6 @@ package org.apache.celeborn.service.deploy.worker.storage
 import java.io.{ByteArrayOutputStream, DataOutputStream, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters.asScalaBufferConverter
@@ -54,7 +53,6 @@ abstract class TierWriterBase(
     val shuffleKey: String,
     val storageManager: StorageManager) extends Logging {
   val metricsCollectCriticalEnabled: Boolean = conf.metricsCollectCriticalEnabled
-  private val WAIT_INTERVAL_MS = 5
 
   var flushBuffer: CompositeByteBuf = _
   var writerCloseTimeoutMs: Long = conf.workerWriterCloseTimeoutMs
@@ -69,10 +67,7 @@ abstract class TierWriterBase(
 
   def write(buf: ByteBuf): Unit = {
     ensureNotClosed()
-    if (notifier.hasException) {
-      handleException()
-      return
-    }
+    notifier.checkException()
 
     flushLock.synchronized {
       metaHandler.beforeWrite(buf)
@@ -81,7 +76,7 @@ abstract class TierWriterBase(
     }
 
     metaHandler.afterWrite(buf.readableBytes())
-    numPendingWrites.decrementAndGet()
+    notifier.completed(numPendingWrites)
   }
 
   def handleException(): Unit
@@ -102,20 +97,33 @@ abstract class TierWriterBase(
   // close and destroy need to be invoked in synchronized blocks
   def close(): Long = {
     ensureNotClosed()
+    closed = true
     try {
-      waitOnNoPending(numPendingWrites, false)
-      closed = true
+      // PartitionDataWriter already drained accepted writes outside its
+      // monitor. Check any recorded drain error before flushing or publishing.
+      notifier.checkException()
       finalFlush()
       metaHandler.afterClose()
-      waitOnNoPending(notifier.numPendingFlushes, true)
-    } finally {
+      notifier.drain(notifier.numPendingFlushes, writerCloseTimeoutMs)
+      notifier.checkException()
       returnBuffer(false)
-      try {
-        closeStreams()
-      } catch {
-        case e: IOException =>
-          logWarning(s"close file writer $this failed", e)
-      }
+      // force(), stream close and completion of a remote upload are part of
+      // commit. None may fail silently or run after an earlier flush failure.
+      closeStreams()
+    } catch {
+      case failure: Throwable =>
+        def cleanup(action: => Unit): Unit = try action catch {
+          case scala.util.control.NonFatal(other) if other ne failure => failure.addSuppressed(other)
+          case same: Throwable if same eq failure =>
+        }
+        failure match {
+          case e: IOException => notifier.setException(e)
+          case _ => notifier.setException(new IOException("Partition close failed", failure))
+        }
+        cleanup(metaHandler.beforeDestroy())
+        cleanup(returnBuffer(true))
+        cleanup(closeResource())
+        throw failure
     }
     notifyFileCommitted()
 
@@ -139,29 +147,6 @@ abstract class TierWriterBase(
 
   // this method is not used in memory tier writer
   def finalFlush(): Unit = {}
-
-  @throws[IOException]
-  private def waitOnNoPending(counter: AtomicInteger, failWhenTimeout: Boolean): Unit = {
-    var waitTime = writerCloseTimeoutMs
-    while (counter.get > 0 && waitTime > 0) {
-      try {
-        notifier.checkException()
-        TimeUnit.MILLISECONDS.sleep(WAIT_INTERVAL_MS)
-      } catch {
-        case e: InterruptedException =>
-          val ioe = new IOException(e)
-          notifier.setException(ioe)
-          throw ioe
-      }
-      waitTime -= WAIT_INTERVAL_MS
-    }
-    if (counter.get > 0 && failWhenTimeout) {
-      val ioe = new IOException(s"Wait pending actions timeout after $writerCloseTimeoutMs ms.")
-      notifier.setException(ioe)
-      throw ioe
-    }
-    notifier.checkException()
-  }
 
   def closeStreams(): Unit
 
@@ -731,12 +716,7 @@ class DfsTierWriter(
     storageManager.notifyFileInfoCommitted(shuffleKey, filename, dfsFileInfo)
 
   override def closeResource(): Unit = {
-    if (s3MultipartUploadHandler != null) {
-      s3MultipartUploadHandler.close()
-    }
-    if (ossMultipartUploadHandler != null) {
-      ossMultipartUploadHandler.close()
-    }
+    try closeHdfsStream() finally handleException()
   }
 
   override def cleanLocalOrDfsFiles(): Unit = {

@@ -264,6 +264,52 @@ public class DiskReducePartitionDataWriterSuiteJ {
     return res;
   }
 
+  @Test(timeout = 15000)
+  public void closeWaitsForAdmittedWriteWithoutHoldingItsMonitor() throws Exception {
+    PartitionDataWriterContext context =
+        new PartitionDataWriterContext(
+            SPLIT_THRESHOLD,
+            splitMode,
+            false,
+            new PartitionLocation(
+                1, 0, "host", 1111, 1112, 1113, 1114, PartitionLocation.Mode.PRIMARY, null),
+            "app1-1",
+            1,
+            userIdentifier,
+            PartitionType.REDUCE,
+            false,
+            false);
+    PartitionDataWriter partitionDataWriter =
+        new PartitionDataWriter(
+            PartitionDataWriterSuiteUtils.prepareDiskFileTestEnvironment(
+                tempDir, userIdentifier, localFlusher, true, CONF, storagePolicy, context),
+            source,
+            CONF,
+            DeviceMonitor$.MODULE$.EmptyMonitor(),
+            context);
+
+    byte[] bytes = generateData();
+    ByteBuf buf = Unpooled.wrappedBuffer(bytes);
+    ExecutorService executor = ThreadUtils.newDaemonSingleThreadExecutor("close-during-write");
+    try {
+      partitionDataWriter.incrementPendingWrites();
+      Future<Long> closer = executor.submit(() -> partitionDataWriter.close());
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (!partitionDataWriter.isClosed() && System.nanoTime() < deadline) {
+        Thread.yield();
+      }
+      assertEquals(true, partitionDataWriter.isClosed());
+      assertEquals(false, closer.isDone());
+      partitionDataWriter.write(buf);
+      assertEquals(bytes.length, closer.get(5, TimeUnit.SECONDS).longValue());
+      org.junit.Assert.assertArrayEquals(
+          bytes, java.nio.file.Files.readAllBytes(new File(partitionDataWriter.getFilePath()).toPath()));
+    } finally {
+      buf.release();
+      executor.shutdownNow();
+    }
+  }
+
   @Test
   public void testMultiThreadWrite() throws IOException, ExecutionException, InterruptedException {
     final int threadsNum = 8;

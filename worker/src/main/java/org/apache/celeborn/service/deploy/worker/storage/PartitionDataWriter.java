@@ -56,6 +56,8 @@ public class PartitionDataWriter implements DeviceObserver {
   private final String writerString;
   private final StorageManager storageManager;
   private final FlushNotifier notifier = new FlushNotifier();
+  private final Object closeLock = new Object();
+  private volatile boolean closing;
 
   private UserCongestionControlContext userCongestionControlContext = null;
   private volatile TierWriterBase currentTierWriter;
@@ -113,7 +115,7 @@ public class PartitionDataWriter implements DeviceObserver {
   }
 
   public void decrementPendingWrites() {
-    numPendingWrites.decrementAndGet();
+    notifier.completed(numPendingWrites);
   }
 
   // this will only happen if a worker is under memory pressure
@@ -189,7 +191,7 @@ public class PartitionDataWriter implements DeviceObserver {
   }
 
   public boolean isClosed() {
-    return currentTierWriter.closed();
+    return closing || currentTierWriter.closed();
   }
 
   // evict and flush method need to be in a same synchronized block
@@ -215,10 +217,18 @@ public class PartitionDataWriter implements DeviceObserver {
     currentTierWriter.destroy(ioException);
   }
 
-  public synchronized long close() {
-    long length = currentTierWriter.close();
-    source.updateHistogram(WorkerSource.PARTITION_FILE_SIZE(), length);
-    return length;
+  public long close() {
+    synchronized (closeLock) {
+      // PushDataHandler increments before checking isClosed. Any admitted
+      // writes must be able to enter synchronized write() while we drain.
+      closing = true;
+      notifier.drain(numPendingWrites, currentTierWriter.writerCloseTimeoutMs());
+      synchronized (this) {
+        long length = currentTierWriter.close();
+        source.updateHistogram(WorkerSource.PARTITION_FILE_SIZE(), length);
+        return length;
+      }
+    }
   }
 
   public FileInfo getCurrentFileInfo() {

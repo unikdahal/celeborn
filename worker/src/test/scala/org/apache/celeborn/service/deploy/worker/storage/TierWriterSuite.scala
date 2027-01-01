@@ -237,6 +237,19 @@ class TierWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       storageManager)
   }
 
+  test("a pending flush at the deadline cannot publish the file") {
+    val writer = prepareLocalTierWriter(false)
+    writer.writerCloseTimeoutMs = 0
+    writer.notifier.numPendingFlushes.incrementAndGet()
+    val failure = intercept[IOException](writer.close())
+    assert(failure.getMessage.contains("timeout"))
+    writer.notifier.completed(writer.notifier.numPendingFlushes)
+    assert(intercept[IOException](writer.notifier.checkException()) eq failure)
+    Mockito.verify(writer.storageManager, Mockito.never()).notifyFileInfoCommitted(
+      writer.shuffleKey, writer.filename, writer.fileInfo.asInstanceOf[DiskFileInfo])
+    Files.deleteIfExists(java.nio.file.Paths.get(writer.fileInfo.getFilePath))
+  }
+
   test("test memory tier evict to local tier writer") {
     val memoryTierWriter: MemoryTierWriter = prepareMemoryWriter
     val localTierWriter = prepareLocalTierWriter(true)

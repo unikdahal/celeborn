@@ -60,7 +60,6 @@ public class PartitionDataWriterSuiteUtils {
     File file = getTemporaryFile(tempDir);
     DiskFileInfo fileInfo = new DiskFileInfo(file, userIdentifier, conf);
 
-    AtomicInteger numPendingWriters = new AtomicInteger();
     FlushNotifier flushNotifier = new FlushNotifier();
     PartitionMetaHandler metaHandler = null;
     if (!reduceMeta) {
@@ -94,8 +93,8 @@ public class PartitionDataWriterSuiteUtils {
                 new LocalTierWriter(
                     conf,
                     finalMetaHandler,
-                    numPendingWriters,
-                    flushNotifier,
+                    (AtomicInteger) invocation.getArguments()[1],
+                    (FlushNotifier) invocation.getArguments()[2],
                     flusher,
                     source,
                     fileInfo,

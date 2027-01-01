@@ -599,6 +599,12 @@ class PushDataHandler(val workerSource: WorkerSource) extends BaseMessageHandler
         }
         if (!pushMergedDataCallback.isHardSplitPartition(fileWriterIndex)) {
           fileWriter.incrementPendingWrites()
+          // A close can race the split check above. Reserve before the final
+          // admission check, just as in the unmerged path.
+          if (fileWriter.isClosed) {
+            fileWriter.decrementPendingWrites()
+            pushMergedDataCallback.addSplitPartition(fileWriterIndex, StatusCode.HARD_SPLIT)
+          }
         }
       }
       fileWriterIndex += 1
