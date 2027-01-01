@@ -115,6 +115,71 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     }
   }
 
+  test("retained outbound workers isolate credentials, cancellation and timeouts") {
+    val conf = createCelebornConf()
+    conf.set("celeborn.client.retained.shareRpcWorkers.enabled", "true")
+    val registry = new SecretRegistryImpl()
+    def client(app: String): NettyRpcEnv = {
+      val password = java.util.UUID.randomUUID().toString
+      registry.register(app, password)
+      val context = RpcSecurityContext(clientSaslContext = Some(
+        new ClientSaslContextBuilder().withAppId(app).withSaslUser(app)
+          .withSaslPassword(password).build()))
+      RpcEnv.create("retained-client", TransportModuleConstants.RPC_APP_CLIENT_MODULE,
+        "localhost", 0, conf, Role.CLIENT, Some(context)).asInstanceOf[NettyRpcEnv]
+    }
+    val auth = RpcSecurityContext(serverSaslContext = Some(
+      new ServerSaslContextBuilder().withSecretRegistry(registry).build()))
+    val server = RpcEnv.create("manager", TransportModuleConstants.RPC_LIFECYCLEMANAGER_MODULE,
+      "localhost", 0, conf, Role.CLIENT, Some(auth))
+    val a = client("rha1_ha00000000000000000000000000000001_1")
+    val b = client("rha1_ha00000000000000000000000000000002_1")
+    val received = new java.util.concurrent.CountDownLatch(1)
+    try {
+      assert(!server.asInstanceOf[NettyRpcEnv].sharedWorkers)
+      if (RetainedRpcWorkers.supported) {
+        assert(a.sharedWorkers && b.sharedWorkers)
+        assert(a.clientConnectionExecutor eq b.clientConnectionExecutor)
+        assert(a.clientFactory ne b.clientFactory)
+        val local = new InheritableThreadLocal[String]()
+        local.set("request context")
+        try {
+          assert(a.clientConnectionExecutor.submit(new java.util.concurrent.Callable[String] {
+            override def call(): String = local.get()
+          }).get(5, java.util.concurrent.TimeUnit.SECONDS) == null)
+        } finally local.remove()
+      }
+      server.setupEndpoint("isolation", new RpcEndpoint {
+        override val rpcEnv: RpcEnv = server
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case "hold" => received.countDown()
+          case msg => context.reply(msg)
+        }
+      })
+      val first = a.setupEndpointRef(server.address, "isolation")
+      val second = b.setupEndpointRef(server.address, "isolation")
+      val held = first.ask[String]("hold", new RpcTimeout(60.seconds, "test"))
+      assert(received.await(5, java.util.concurrent.TimeUnit.SECONDS))
+      a.shutdown()
+      if (a.sharedWorkers) {
+        intercept[RpcEnvStoppedException](scala.concurrent.Await.result(held, 5.seconds))
+        assert(a.pendingAsks == 0)
+      }
+      intercept[RpcTimeoutException] {
+        scala.concurrent.Await.result(
+          second.ask[String]("hold", new RpcTimeout(100.millis, "test")), 5.seconds)
+      }
+      assert(second.askSync[String]("ok") == "ok")
+    } finally {
+      a.shutdown()
+      b.shutdown()
+      server.shutdown()
+      a.awaitTermination()
+      b.awaitTermination()
+      server.awaitTermination()
+    }
+  }
+
   test("non-existent endpoint") {
     val uri = RpcEndpointAddress(env.address, "nonexist-endpoint").toString
     val e = intercept[CelebornException] {

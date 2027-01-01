@@ -92,14 +92,23 @@ class NettyRpcEnv(
 
   val clientFactory = transportContext.createClientFactory(createClientBootstraps())
 
-  private val timeoutScheduler =
+  private[netty] val sharedWorkers = config.outboundOnly &&
+    celebornConf.getBoolean("celeborn.client.retained.shareRpcWorkers.enabled", false) &&
+    celebornConf.rpcConnectThreads == 64 && RetainedRpcWorkers.supported
+
+  // Cleanup can race admission or a reply. Fail this owner's outstanding asks
+  // before closing its channels, without stopping another owner's deadline.
+  private val outstanding = ConcurrentHashMap.newKeySet[Promise[Any]]()
+  private[netty] def pendingAsks: Int = outstanding.size()
+  private val timeoutScheduler = if (sharedWorkers) RetainedRpcWorkers.deadlines else
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("celeborn-netty-rpc-env-timeout-checker")
 
   // Because TransportClientFactory.createClient is blocking, we need to run it in this thread pool
   // to implement non-blocking send/ask.
-  private[celeborn] val clientConnectionExecutor = ThreadUtils.newDaemonCachedThreadPool(
-    "celeborn-netty-rpc-connection-executor",
-    celebornConf.rpcConnectThreads)
+  private[celeborn] val clientConnectionExecutor =
+    if (sharedWorkers) RetainedRpcWorkers.connects else ThreadUtils.newDaemonCachedThreadPool(
+      "celeborn-netty-rpc-connection-executor",
+      celebornConf.rpcConnectThreads)
 
   @volatile private var server: TransportServer = _
 
@@ -121,6 +130,10 @@ class NettyRpcEnv(
     if (outbox != null) {
       outbox.stop()
     }
+  }
+
+  private[netty] def discardOutbox(outbox: Outbox): Unit = {
+    outboxes.remove(outbox.address, outbox)
   }
 
   private def createServerBootstraps(): java.util.List[TransportServerBootstrap] = {
@@ -262,7 +275,13 @@ class NettyRpcEnv(
         }
     }
 
+    if (sharedWorkers) {
+      outstanding.add(promise)
+      promise.future.onComplete { _ => outstanding.remove(promise) }(ThreadUtils.sameThread)
+      if (isStopped) promise.tryFailure(new RpcEnvStoppedException())
+    }
     try {
+      if (promise.isCompleted) return promise.future.mapTo[T]
       if (remoteAddr == address) {
         val p = Promise[Any]()
         p.future.onComplete {
@@ -277,7 +296,7 @@ class NettyRpcEnv(
           (client, response) => onSuccess(deserialize[Any](client, response)))
         postToOutbox(message.receiver, rpcMessage)
         promise.future.failed.foreach {
-          case _: TimeoutException => rpcMessage.onTimeout()
+          case _: TimeoutException | _: RpcEnvStoppedException => rpcMessage.onTimeout()
           case _ =>
         }(ThreadUtils.sameThread)
       }
@@ -292,7 +311,7 @@ class NettyRpcEnv(
         timeout.duration.toNanos,
         TimeUnit.NANOSECONDS)
       promise.future.onComplete { v =>
-        timeoutCancelable.cancel(true)
+        timeoutCancelable.cancel(!sharedWorkers)
       }(ThreadUtils.sameThread)
     } catch {
       case NonFatal(e) =>
@@ -337,13 +356,17 @@ class NettyRpcEnv(
       return
     }
 
+    if (sharedWorkers) {
+      val active = outstanding.iterator()
+      while (active.hasNext) active.next().tryFailure(new RpcEnvStoppedException())
+    }
     val iter = outboxes.values().iterator()
     while (iter.hasNext()) {
       val outbox = iter.next()
       outboxes.remove(outbox.address)
       outbox.stop(new RpcEnvStoppedException())
     }
-    if (timeoutScheduler != null) {
+    if (!sharedWorkers && timeoutScheduler != null) {
       timeoutScheduler.shutdownNow()
     }
     if (dispatcher != null) {
@@ -358,7 +381,7 @@ class NettyRpcEnv(
     if (null != transportContext) {
       transportContext.close();
     }
-    if (clientConnectionExecutor != null) {
+    if (!sharedWorkers && clientConnectionExecutor != null) {
       clientConnectionExecutor.shutdownNow()
     }
     if (_rpcSource != null) {

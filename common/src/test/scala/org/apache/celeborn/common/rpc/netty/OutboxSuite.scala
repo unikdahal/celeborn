@@ -39,6 +39,29 @@ class OutboxSuite extends CelebornFunSuite {
       },
       (_, _) => ())
 
+  test("rejected connection fails every caller without waiting for timeout") {
+    val nettyEnv = mock(classOf[NettyRpcEnv])
+    val pool = new java.util.concurrent.ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS,
+      new java.util.concurrent.SynchronousQueue[Runnable]())
+    pool.shutdownNow()
+    when(nettyEnv.clientConnectionExecutor).thenReturn(pool)
+    val outbox = new Outbox(nettyEnv, RpcAddress("localhost", 12345))
+    val failure = new AtomicReference[Throwable]()
+    val failed = new CountDownLatch(2)
+    outbox.send(failureMessage(failure, failed))
+    outbox.send(failureMessage(failure, failed))
+    assert(failed.getCount == 0)
+    assert(failure.get().isInstanceOf[java.util.concurrent.RejectedExecutionException])
+  }
+
+  test("an expired queued call cannot start after the connection is ready") {
+    val transport = mock(classOf[org.apache.celeborn.common.network.client.TransportClient])
+    val message = failureMessage(new AtomicReference[Throwable](), new CountDownLatch(1))
+    message.onTimeout()
+    message.sendWith(transport)
+    org.mockito.Mockito.verifyNoInteractions(transport)
+  }
+
   test("send after terminal stop uses the original cause") {
     val outbox = new Outbox(mock(classOf[NettyRpcEnv]), RpcAddress("localhost", 12345))
     val cause = new RpcEnvStoppedException()

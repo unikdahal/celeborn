@@ -18,7 +18,7 @@
 package org.apache.celeborn.common.rpc.netty
 
 import java.nio.ByteBuffer
-import java.util.concurrent.Callable
+import java.util.concurrent.{Callable, RejectedExecutionException}
 import javax.annotation.concurrent.GuardedBy
 
 import scala.util.control.NonFatal
@@ -57,20 +57,25 @@ private[celeborn] case class RpcOutboxMessage(
     _onSuccess: (TransportClient, ByteBuffer) => Unit)
   extends OutboxMessage with RpcResponseCallback with Logging {
 
-  private var client: TransportClient = _
+  @volatile private var expired = false
+  @volatile private var client: TransportClient = _
+  @volatile private var registered = false
   private var requestId: Long = _
 
-  override def sendWith(client: TransportClient): Unit = {
-    this.client = client
-    this.requestId = client.sendRpc(content, this)
+  override def sendWith(channel: TransportClient): Unit = {
+    // An expired call waiting for a connection must never be dispatched.
+    // Publish the real request id before timeout can remove the callback.
+    if (!expired) {
+      client = channel
+      requestId = channel.sendRpc(content, this)
+      registered = true
+      if (expired) channel.removeRpcRequest(requestId)
+    }
   }
 
   def onTimeout(): Unit = {
-    if (client != null) {
-      client.removeRpcRequest(requestId)
-    } else {
-      logError("Ask timeout before connecting successfully")
-    }
+    expired = true
+    if (registered) client.removeRpcRequest(requestId)
   }
 
   override def onFailure(e: Throwable): Unit = {
@@ -83,7 +88,7 @@ private[celeborn] case class RpcOutboxMessage(
 
 }
 
-private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
+private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) extends Logging {
 
   outbox => // Give this an alias so we can use it more clearly in closures.
 
@@ -140,6 +145,7 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
    */
   private def drainOutbox(): Unit = {
     var message: OutboxMessage = null
+    var rejected: RejectedExecutionException = null
     synchronized {
       if (stopped) {
         return
@@ -150,18 +156,27 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
       }
       if (client == null || !client.isActive) {
         // There is no connect task but client is null, so we need to launch the connect task.
-        launchConnectTask()
-        return
+        try {
+          launchConnectTask()
+          return
+        } catch {
+          case e: RejectedExecutionException =>
+            stopped = true
+            stopCause = e
+            rejected = e
+        }
+      } else {
+        if (draining) return
+        message = messages.poll()
+        if (message == null) return
+        draining = true
       }
-      if (draining) {
-        // There is some thread draining, so just exit
-        return
-      }
-      message = messages.poll()
-      if (message == null) {
-        return
-      }
-      draining = true
+    }
+    if (rejected != null) {
+      // Detach this exact generation and run callbacks outside the monitor.
+      nettyEnv.discardOutbox(this)
+      drainFailures(rejected)
+      return
     }
     while (true) {
       try {
@@ -169,11 +184,11 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
         if (_client != null) {
           message.sendWith(_client)
         } else {
-          assert(stopped == true)
+          message.onFailure(synchronized { stopCause })
         }
       } catch {
         case NonFatal(e) =>
-          handleNetworkFailure(e)
+          try message.onFailure(e) finally handleNetworkFailure(e)
           return
       }
       synchronized {
@@ -203,10 +218,10 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
           }
         } catch {
           case ie: InterruptedException =>
-            // exit
+            handleNetworkFailure(ie)
+            Thread.currentThread().interrupt()
             return
           case NonFatal(e) =>
-            outbox.synchronized { connectFuture = null }
             handleNetworkFailure(e)
             return
         }
@@ -223,7 +238,7 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
    */
   private def handleNetworkFailure(e: Throwable): Unit = {
     synchronized {
-      assert(connectFuture == null)
+      connectFuture = null
       if (stopped) {
         return
       }
@@ -233,15 +248,20 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
     }
     // Remove this Outbox from nettyEnv so that the further messages will create a new Outbox along
     // with a new connection
-    nettyEnv.removeOutbox(address)
+    nettyEnv.discardOutbox(this)
+    drainFailures(e)
+  }
 
+  private def drainFailures(e: Throwable): Unit = {
     // Notify the connection failure for the remaining messages
     //
     // We always check `stopped` before updating messages, so here we can make sure no thread will
     // update messages and it's safe to just drain the queue.
     var message = messages.poll()
     while (message != null) {
-      message.onFailure(e)
+      try message.onFailure(e) catch {
+        case NonFatal(failure) => logWarning("RPC failure callback failed", failure)
+      }
       message = messages.poll()
     }
     assert(messages.isEmpty)
@@ -268,16 +288,13 @@ private[celeborn] class Outbox(nettyEnv: NettyRpcEnv, val address: RpcAddress) {
       stopCause = cause
       if (connectFuture != null) {
         connectFuture.cancel(true)
+        if (nettyEnv.sharedWorkers) {
+          nettyEnv.clientConnectionExecutor.remove(connectFuture.asInstanceOf[Runnable])
+        }
       }
       closeClient()
     }
 
-    // We always check `stopped` before updating messages, so here we can make sure no thread will
-    // update messages and it's safe to just drain the queue.
-    var message = messages.poll()
-    while (message != null) {
-      message.onFailure(cause)
-      message = messages.poll()
-    }
+    drainFailures(cause)
   }
 }
