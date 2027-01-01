@@ -401,6 +401,18 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     heartbeater.awaitInitialHeartbeat()
   }
 
+  /** Local driver API only. No remote RPC can supply an election vector.
+   * Continue through the regular StageEnd and worker commit machinery.
+   */
+  def completeRetainedStage(shuffleId: Int, accepted: Array[Int]): Unit = {
+    require(retained && registeredShuffle.contains(shuffleId) &&
+      getPartitionType(shuffleId) == PartitionType.REDUCE, "Expected a registered retained shuffle")
+    commitManager.getCommitHandler(shuffleId)
+      .asInstanceOf[org.apache.celeborn.client.commit.ReducePartitionCommitHandler]
+      .acceptRetainedWinners(shuffleId, accepted)
+    self.send(StageEnd(shuffleId))
+  }
+
   def newRetainedDriverClient(): ShuffleClientImpl = {
     require(retained)
     new ShuffleClientImpl(appUniqueId, conf, userIdentifier, self, retainedSecret.get)

@@ -24,6 +24,58 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("retained winner election is complete, exclusive and isolated from late attempts") {
+    import java.util.concurrent.{Callable, CyclicBarrier, Executors, ThreadPoolExecutor}
+    import org.apache.celeborn.client.commit.ReducePartitionCommitHandler
+    import org.apache.celeborn.common.CelebornConf
+
+    val pool = Executors.newFixedThreadPool(2).asInstanceOf[ThreadPoolExecutor]
+    try {
+      def handler(integrity: Boolean) = {
+        val conf = new CelebornConf()
+        conf.set("celeborn.client.shuffle.integrityCheck.enabled", integrity.toString)
+        new ReducePartitionCommitHandler("rha1_ha00000000000000000000000000000001_1",
+          conf, null, null, null, pool, null, null)
+      }
+      val h = handler(false)
+      val crc = handler(true)
+      crc.registerShuffle(1, 2, false, 1)
+      intercept[IllegalArgumentException](crc.acceptRetainedWinners(1, Array(1, 2)))
+      intercept[IllegalArgumentException](h.acceptRetainedWinners(1, Array(1, 2)))
+      h.registerShuffle(1, 2, false, 1)
+      intercept[IllegalArgumentException](h.acceptRetainedWinners(1, Array(1)))
+      intercept[IllegalArgumentException](h.acceptRetainedWinners(1, Array(1, -1)))
+      assert(h.getMapperAttempts(1).sameElements(Array(-1, -1)))
+      val barrier = new CyclicBarrier(2)
+      val votes = Seq(Array(1, 2), Array(3, 4)).map { ids =>
+        pool.submit(new Callable[Option[Array[Int]]] {
+          override def call(): Option[Array[Int]] = {
+            barrier.await(5, TimeUnit.SECONDS)
+            try {
+              h.acceptRetainedWinners(1, ids)
+              val saved = ids.clone()
+              ids(0) = 99
+              Some(saved)
+            } catch {
+              case _: IllegalArgumentException => None
+            }
+          }
+        })
+      }
+      val accepted = votes.flatMap(_.get(10, TimeUnit.SECONDS))
+      assert(accepted.length == 1)
+      assert(h.areAllMapperAttemptsFinished(1))
+      def vote(id: Int) = h.finishMapperAttempt(id, 0, 71, 2,
+        -1, null, _ => (), 1, Array.empty[Int], Array.empty[Long])
+      assert(vote(1) == (false, false))
+      assert(h.getMapperAttempts(1).sameElements(accepted.head))
+      h.registerShuffle(2, 2, false, 1)
+      assert(vote(2) == (true, false))
+      intercept[IllegalArgumentException](h.acceptRetainedWinners(2, Array(1, 2)))
+      assert(h.getMapperAttempts(2).sameElements(Array(71, -1)))
+    } finally pool.shutdownNow()
+  }
+
   test("on-demand timers start once and cannot restart after concurrent cancellation") {
     import java.util.concurrent.{Callable, CountDownLatch, Executors}
     import java.util.concurrent.atomic.AtomicInteger

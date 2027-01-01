@@ -313,6 +313,28 @@ class ReducePartitionCommitHandler(
     }
   }
 
+  /** One driver-only transition under the same lock as individual MapperEnd.
+   * Unpublished maps (including zero-length ones) have no vote. Never merge
+   * a scheduler decision with already registered votes or an earlier commit.
+   */
+  private[client] def acceptRetainedWinners(shuffleId: Int, accepted: Array[Int]): Unit = {
+    require(!shuffleIntegrityCheckEnabled && accepted.nonEmpty,
+      "Retained winners require a nonempty frame-proof stage")
+    val elected = accepted.clone()
+    require(elected.forall(_ >= 0), "Incomplete retained winner vector")
+    val lock = shuffleIdLocks.get(shuffleId)
+    require(lock != null, "Missing shuffle registration")
+    lock.synchronized {
+      val initial = shuffleMapperAttempts.get(shuffleId)
+      require((shuffleIdLocks.get(shuffleId) eq lock) && initial != null &&
+        initial.length == elected.length && shuffleToCompletedMappers.get(shuffleId) == 0 &&
+        initial.forall(_ == -1) && !isStageEndOrInProcess(shuffleId),
+        "Missing registration, conflicting mapper vote or closed stage")
+      shuffleMapperAttempts.put(shuffleId, elected)
+      shuffleToCompletedMappers.put(shuffleId, elected.length)
+    }
+  }
+
   override def finishMapperAttempt(
       shuffleId: Int,
       mapId: Int,

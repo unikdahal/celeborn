@@ -2189,6 +2189,31 @@ public class ShuffleClientImpl extends ShuffleClient {
     }
   }
 
+  /**
+   * Drain an authenticated retained attempt without voting for it. Spark may still discard
+   * the task result after this method returns. Only the driver can elect winners from its
+   * complete set of scheduler receipts. This path cannot represent failed-batch exclusions
+   * or Celeborn CRC metadata, so never acknowledge either through a receipt.
+   */
+  public void drainRetainedAttempt(int shuffleId, int mapId, int attemptId) throws IOException {
+    if (retainedPassword == null || !authEnabled || shuffleIntegrityCheckEnabled) {
+      throw new IllegalStateException("Expected authenticated retained frame proofs");
+    }
+    String mapKey = Utils.makeMapKey(shuffleId, mapId, attemptId);
+    PushState state = getPushState(mapKey);
+    try {
+      limitZeroInFlight(mapKey, state);
+      if (state.exception.get() != null) {
+        throw state.exception.get();
+      }
+      if (!state.getFailedBatches().isEmpty()) {
+        throw new CelebornIOException("Retained map requires fresh attempt after failed batches");
+      }
+    } finally {
+      pushStates.remove(mapKey, state);
+    }
+  }
+
   @Override
   public void mapperEnd(int shuffleId, int mapId, int attemptId, int numMappers, int numPartitions)
       throws IOException {
