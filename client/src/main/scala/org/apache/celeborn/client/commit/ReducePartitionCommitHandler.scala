@@ -169,6 +169,7 @@ class ReducePartitionCommitHandler(
   override def setStageEnd(shuffleId: Int): Unit = {
     getReducerFileGroupRequest synchronized {
       stageEndShuffleSet.add(shuffleId)
+      getReducerFileGroupRequest.notifyAll()
     }
 
     val requests = getReducerFileGroupRequest.remove(shuffleId)
@@ -196,37 +197,27 @@ class ReducePartitionCommitHandler(
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {
-    if (isStageEnd(shuffleId)) {
-      logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
-      return false
-    } else {
-      inProcessStageEndShuffleSet.synchronized {
-        if (inProcessStageEndShuffleSet.contains(shuffleId)) {
-          logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
-          return false
-        } else {
-          inProcessStageEndShuffleSet.add(shuffleId)
-        }
-      }
+    inProcessStageEndShuffleSet.synchronized {
+      if (isStageEndOrInProcess(shuffleId)) return false
+      inProcessStageEndShuffleSet.add(shuffleId)
     }
 
-    // ask allLocations workers holding partitions to commit files
-    val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
-    val (dataLost, commitFailedWorkers) = handleFinalCommitFiles(shuffleId, allocatedWorkers)
-    recordWorkerFailure(commitFailedWorkers)
-    // reply
-    if (!dataLost) {
-      logInfo(s"Succeed to handle stageEnd for $shuffleId.")
-      // record in stageEndShuffleSet
-      setStageEnd(shuffleId)
-    } else {
-      logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
-      dataLostShuffleSet.add(shuffleId)
-      // record in stageEndShuffleSet
-      setStageEnd(shuffleId)
+    var publishable = false
+    try {
+      val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
+      val (dataLost, failedWorkers) = handleFinalCommitFiles(shuffleId, allocatedWorkers)
+      recordWorkerFailure(failedWorkers)
+      publishable = !dataLost
+      if (dataLost) logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
+      else logInfo(s"Succeed to handle stageEnd for $shuffleId.")
+      true
+    } finally {
+      // Release every pending GetReducerFileGroup with data loss on failure.
+      // A repeated StageEnd must not start a second commit after an exception.
+      if (!publishable) dataLostShuffleSet.add(shuffleId)
+      try setStageEnd(shuffleId)
+      finally inProcessStageEndShuffleSet.remove(shuffleId)
     }
-    inProcessStageEndShuffleSet.remove(shuffleId)
-    true
   }
 
   private def handleFinalCommitFiles(
@@ -239,7 +230,7 @@ class ReducePartitionCommitHandler(
     val parallelCommitResult = parallelCommitFiles(shuffleId, allocatedWorkers, None)
 
     // check all inflight request complete
-    waitInflightRequestComplete(shuffleCommittedInfo)
+    shuffleCommittedInfo.awaitBatches(stageEndTimeout)
 
     // check data lost
     val dataLost = checkDataLost(
@@ -266,12 +257,6 @@ class ReducePartitionCommitHandler(
       shuffleCommittedInfo: ShuffleCommittedInfo): mutable.Set[PartitionLocation] = {
     shuffleCommittedInfo.unhandledPartitionLocations.asScala.filterNot { partitionLocation =>
       shuffleCommittedInfo.handledPartitionLocations.contains(partitionLocation)
-    }
-  }
-
-  private def waitInflightRequestComplete(shuffleCommittedInfo: ShuffleCommittedInfo): Unit = {
-    while (shuffleCommittedInfo.allInFlightCommitRequestNum.get() > 0) {
-      Thread.sleep(1000)
     }
   }
 
@@ -590,13 +575,15 @@ class ReducePartitionCommitHandler(
   }
 
   override def waitStageEnd(shuffleId: Int): (Boolean, Long) = {
-    var timeout = stageEndTimeout
-    val delta = 100
-    while (!isStageEnd(shuffleId) && timeout > 0) {
-      Thread.sleep(delta)
-      timeout = timeout - delta
+    val start = System.nanoTime()
+    val deadline = start + TimeUnit.MILLISECONDS.toNanos(stageEndTimeout)
+    getReducerFileGroupRequest.synchronized {
+      var left = deadline - System.nanoTime()
+      while (!isStageEnd(shuffleId) && left > 0) {
+        TimeUnit.NANOSECONDS.timedWait(getReducerFileGroupRequest, left)
+        left = deadline - System.nanoTime()
+      }
+      (!isStageEnd(shuffleId), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
     }
-
-    (timeout <= 0, stageEndTimeout - timeout)
   }
 }

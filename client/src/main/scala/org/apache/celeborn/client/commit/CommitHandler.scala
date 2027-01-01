@@ -159,7 +159,7 @@ abstract class CommitHandler(
   def decrementInFlightNum(
       shuffleCommittedInfo: ShuffleCommittedInfo,
       workerToRequests: Map[WorkerInfo, collection.Set[PartitionLocation]]): Unit = {
-    shuffleCommittedInfo.allInFlightCommitRequestNum.addAndGet(-workerToRequests.size)
+    shuffleCommittedInfo.completeBatch(workerToRequests.size)
   }
 
   /**

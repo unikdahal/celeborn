@@ -24,6 +24,51 @@ import scala.concurrent.{Future, Promise}
 import org.apache.celeborn.CelebornFunSuite
 
 class RpcCompletionSuite extends CelebornFunSuite {
+  test("split commits drain on last completion and retain errors after the count reaches zero") {
+    import java.io.IOException
+    import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeoutException}
+
+    def pending(n: Int) = {
+      val info = CommitManager.newCommittedInfo()
+      info.allInFlightCommitRequestNum.set(n)
+      info
+    }
+    val executor = Executors.newSingleThreadExecutor()
+    try {
+      val partial = pending(2)
+      val started = new CountDownLatch(1)
+      val result = executor.submit(new Callable[Unit] {
+        override def call(): Unit = partial.synchronized {
+          started.countDown()
+          partial.awaitBatches(30000)
+        }
+      })
+      assert(started.await(5, TimeUnit.SECONDS))
+      partial.completeBatch(1)
+      assert(!result.isDone)
+      partial.completeBatch(1)
+      result.get(5, TimeUnit.SECONDS)
+      partial.awaitBatches(0)
+      val failed = pending(1)
+      val broken = new IOException("failed to commit a split file")
+      failed.failBatch(broken)
+      failed.failBatch(new IOException("second failure"))
+      failed.completeBatch(1)
+      assert(intercept[IOException](failed.awaitBatches(0)).getCause eq broken)
+      val late = pending(1)
+      assert(intercept[IOException](late.awaitBatches(1)).getCause.isInstanceOf[TimeoutException])
+      late.completeBatch(1)
+      assert(intercept[IOException](late.awaitBatches(1)).getCause.isInstanceOf[TimeoutException])
+      val cancelled = pending(1)
+      Thread.currentThread().interrupt()
+      try {
+        assert(intercept[IOException](cancelled.awaitBatches(30000)).getCause
+          .isInstanceOf[InterruptedException])
+        assert(Thread.currentThread().isInterrupted)
+      } finally Thread.interrupted()
+    } finally executor.shutdownNow()
+  }
+
   test("retained winner election is complete, exclusive and isolated from late attempts") {
     import java.util.concurrent.{Callable, CyclicBarrier, Executors, ThreadPoolExecutor}
     import org.apache.celeborn.client.commit.ReducePartitionCommitHandler
@@ -31,11 +76,13 @@ class RpcCompletionSuite extends CelebornFunSuite {
 
     val pool = Executors.newFixedThreadPool(2).asInstanceOf[ThreadPoolExecutor]
     try {
+      val stages = new CommitManager.CommittedPartitionInfo
+      val workers = new LifecycleManager.ShuffleAllocatedWorkers
       def handler(integrity: Boolean) = {
         val conf = new CelebornConf()
         conf.set("celeborn.client.shuffle.integrityCheck.enabled", integrity.toString)
         new ReducePartitionCommitHandler("rha1_ha00000000000000000000000000000001_1",
-          conf, null, null, null, pool, null, null)
+          conf, workers, stages, null, pool, null, null)
       }
       val h = handler(false)
       val crc = handler(true)
@@ -73,6 +120,16 @@ class RpcCompletionSuite extends CelebornFunSuite {
       assert(vote(2) == (true, false))
       intercept[IllegalArgumentException](h.acceptRetainedWinners(2, Array(1, 2)))
       assert(h.getMapperAttempts(2).sameElements(Array(71, -1)))
+      // All outstanding split requests already returned. The background
+      // failure must still reach stage end and every later reader.
+      val stage = CommitManager.newCommittedInfo()
+      stages.put(1, stage)
+      val lost = new java.io.IOException("failed batch")
+      stage.failBatch(lost)
+      assert(intercept[java.io.IOException](h.tryFinalCommit(1, _ => ())).getCause eq lost)
+      assert(h.isStageEnd(1) && h.isStageDataLost(1))
+      assert(!h.tryFinalCommit(1, _ => ()))
+      assert(!h.waitStageEnd(1)._1)
     } finally pool.shutdownNow()
   }
 

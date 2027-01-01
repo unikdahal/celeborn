@@ -66,10 +66,58 @@ case class ShuffleCommittedInfo(
     // for ReducePartition, number of in flight commit requests to worker
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
-    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger])
+    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
+  // Once a split file is handed to a background commit, the final pass skips
+  // it. An exception must remain visible even after the last task exits.
+  private var batchFailure: Throwable = _
+
+  private[client] def failBatch(cause: Throwable): Unit = synchronized {
+    if (batchFailure == null) batchFailure = cause
+    notifyAll()
+  }
+
+  private[client] def completeBatch(requests: Int): Unit = synchronized {
+    val left = allInFlightCommitRequestNum.addAndGet(-requests)
+    if (left < 0) failBatch(new IllegalStateException("Commit count underflow"))
+    else if (left == 0) notifyAll()
+  }
+
+  private[client] def awaitBatches(timeoutMs: Long): Unit = synchronized {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (batchFailure == null && allInFlightCommitRequestNum.get() > 0) {
+      val left = deadline - System.nanoTime()
+      if (left <= 0) {
+        failBatch(new java.util.concurrent.TimeoutException("Pending hard split commits"))
+      } else {
+        try TimeUnit.NANOSECONDS.timedWait(this, left)
+        catch {
+          case interrupted: InterruptedException =>
+            failBatch(interrupted)
+            Thread.currentThread().interrupt()
+        }
+      }
+    }
+    if (batchFailure != null) throw new java.io.IOException("Split commit failed", batchFailure)
+  }
+}
 
 object CommitManager {
   type CommittedPartitionInfo = ConcurrentHashMap[Int, ShuffleCommittedInfo]
+  private[client] def newCommittedInfo(): ShuffleCommittedInfo =
+    ShuffleCommittedInfo(
+      JavaUtils.newConcurrentHashMap[Int, util.List[String]](),
+      JavaUtils.newConcurrentHashMap[Int, util.List[String]](),
+      JavaUtils.newConcurrentHashMap[String, WorkerInfo](),
+      JavaUtils.newConcurrentHashMap[String, WorkerInfo](),
+      JavaUtils.newConcurrentHashMap[String, StorageInfo](),
+      JavaUtils.newConcurrentHashMap[String, StorageInfo](),
+      JavaUtils.newConcurrentHashMap[String, RoaringBitmap](),
+      new LongAdder,
+      new util.HashSet[PartitionLocation](),
+      new util.HashSet[PartitionLocation](),
+      new AtomicInteger(),
+      JavaUtils.newConcurrentHashMap[Int, AtomicInteger]())
+
 }
 
 class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManager: LifecycleManager)
@@ -159,6 +207,11 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
 
                         lifecycleManager.workerStatusTracker.recordWorkerFailure(
                           commitFilesFailedWorkers)
+                      } catch {
+                        case failure: Throwable =>
+                          shuffleCommittedInfo.failBatch(failure)
+                          logError(s"Batch commit failed for shuffle $shuffleId", failure)
+                          throw failure
                       } finally {
                         // when batch commit thread ends, we need decrementInFlightNum
                         commitHandler.decrementInFlightNum(shuffleCommittedInfo, workerToRequests)
@@ -188,21 +241,7 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
       numMappers: Int,
       isSegmentGranularityVisible: Boolean,
       numPartitions: Int): Unit = {
-    committedPartitionInfo.put(
-      shuffleId,
-      ShuffleCommittedInfo(
-        JavaUtils.newConcurrentHashMap[Int, util.List[String]](),
-        JavaUtils.newConcurrentHashMap[Int, util.List[String]](),
-        JavaUtils.newConcurrentHashMap[String, WorkerInfo](),
-        JavaUtils.newConcurrentHashMap[String, WorkerInfo](),
-        JavaUtils.newConcurrentHashMap[String, StorageInfo](),
-        JavaUtils.newConcurrentHashMap[String, StorageInfo](),
-        JavaUtils.newConcurrentHashMap[String, RoaringBitmap](),
-        new LongAdder,
-        new util.HashSet[PartitionLocation](),
-        new util.HashSet[PartitionLocation](),
-        new AtomicInteger(),
-        JavaUtils.newConcurrentHashMap[Int, AtomicInteger]()))
+    committedPartitionInfo.put(shuffleId, CommitManager.newCommittedInfo())
 
     getCommitHandler(shuffleId).registerShuffle(
       shuffleId,
